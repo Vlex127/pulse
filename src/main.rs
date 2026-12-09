@@ -1,0 +1,155 @@
+mod baseline;
+mod collector;
+mod config;
+mod crash;
+mod db;
+mod group;
+mod mailer;
+mod report;
+mod style;
+mod sys;
+
+use config::Config;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+fn main() {
+    let cfg = Config::from_env();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        None | Some("run") => cmd_run(cfg),
+        Some("report") => cmd_report(cfg, args.get(1).cloned()),
+        Some("monthly-report") => cmd_monthly_report(cfg, args.get(1).cloned()),
+        Some("test-mail") => cmd_test_mail(cfg),
+        Some("status") => cmd_status(cfg),
+        _ => {
+            eprintln!(
+                "pulse - tiny PC monitor\n\n\
+                 usage:\n  pulse run                 collect + queue + email (this is what systemd runs)\n  \
+                  pulse report [YYYY-MM-DD] print a day's HTML report to stdout (default: today)\n  \
+                  pulse monthly-report [YYYY-MM] print a month's HTML report (default: this month)\n  \
+                  pulse test-mail           send a test email using your SMTP settings\n  \
+                 pulse status              show DB stats and pending emails"
+            );
+        }
+    }
+}
+
+fn cmd_run(cfg: Config) {
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = running.clone();
+        ctrlc::set_handler(move || r.store(false, Ordering::SeqCst)).expect("failed to set signal handler");
+    }
+
+    // Reporter thread, restarted if it ever panics.
+    let reporter = {
+        let c = cfg.clone();
+        let r = running.clone();
+        thread::spawn(move || {
+            while r.load(Ordering::SeqCst) {
+                let (c2, r2) = (c.clone(), r.clone());
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    report::run_reporter(c2, r2)
+                }));
+                if res.is_err() {
+                    eprintln!("[pulse] reporter panicked, restarting in 5s");
+                    thread::sleep(Duration::from_secs(5));
+                } else {
+                    break;
+                }
+            }
+        })
+    };
+
+    // Collector on the main thread; if the DB breaks, keep retrying instead of exiting.
+    while running.load(Ordering::SeqCst) {
+        match collector::run(&cfg, running.clone()) {
+            Ok(()) => break,
+            Err(e) => {
+                eprintln!("[pulse] collector error: {e}; retrying in 5s");
+                thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+    running.store(false, Ordering::SeqCst);
+    let _ = reporter.join();
+}
+
+fn cmd_report(cfg: Config, day: Option<String>) {
+    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let day = day.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    match report::build_day(&conn, &cfg, &day) {
+        Ok(Some((subject, html))) => {
+            eprintln!("Subject: {subject}");
+            println!("{html}");
+        }
+        Ok(None) => eprintln!("no samples for {day}"),
+        Err(e) => eprintln!("report failed: {e}"),
+    }
+}
+
+fn cmd_monthly_report(cfg: Config, month: Option<String>) {
+    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let month = month.unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+    match report::build_month(&conn, &cfg, &month) {
+        Ok(Some((subject, html))) => {
+            eprintln!("Subject: {subject}");
+            println!("{html}");
+        }
+        Ok(None) => eprintln!("no samples for {month}"),
+        Err(e) => eprintln!("monthly report failed: {e}"),
+    }
+}
+
+fn cmd_test_mail(cfg: Config) {
+    match mailer::send_html(&cfg, "[pulse] test email", "<p>pulse can send mail.</p>") {
+        Ok(()) => println!("sent to {}", cfg.mail_to.clone().unwrap_or_default()),
+        Err(e) => eprintln!("failed: {e}"),
+    }
+}
+
+fn cmd_status(cfg: Config) {
+    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0))
+        .unwrap_or(0);
+    let last = conn
+        .query_row("SELECT MAX(ts) FROM samples", [], |r| r.get::<_, Option<i64>>(0))
+        .ok()
+        .flatten();
+    let queued: i64 = conn
+        .query_row("SELECT COUNT(*) FROM outbox WHERE sent_ts IS NULL", [], |r| r.get(0))
+        .unwrap_or(0);
+    let events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap_or(0);
+    println!("db:            {}", cfg.db_path.display());
+    println!("samples:       {count}");
+    match last {
+        Some(ts) => println!("last sample:   {} ago", fmt_ago(chrono::Utc::now().timestamp() - ts)),
+        None => println!("last sample:   never"),
+    }
+    println!("events logged: {events}");
+    println!("emails queued: {queued}");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (down, up) = db::daily_usage(&conn, &today);
+    println!(
+        "data today:    {:.1} MB down / {:.1} MB up",
+        down as f64 / 1_048_576.0,
+        up as f64 / 1_048_576.0
+    );
+    println!("smtp ready:    {}", cfg.mail_ready());
+}
+
+fn fmt_ago(secs: i64) -> String {
+    if secs < 120 {
+        format!("{secs}s")
+    } else if secs < 7200 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}

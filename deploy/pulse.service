@@ -1,0 +1,21 @@
+[Unit]
+Description=pulse - PC usage monitor and daily report mailer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PULSE_DB=/var/lib/pulse/pulse.db
+EnvironmentFile=-/etc/pulse/pulse.env
+ExecStart=/usr/local/bin/pulse run
+StateDirectory=pulse
+Restart=always
+RestartSec=5
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=yes
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
