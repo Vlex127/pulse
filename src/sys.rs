@@ -15,6 +15,7 @@ pub struct Mem {
 
 pub struct ProcStat {
     pub pid: u32,
+    pub start_ticks: u64,
     pub name: String,
     pub ticks: u64,
     pub rss_kb: u64,
@@ -24,6 +25,35 @@ pub fn boot_id() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+/// Seconds elapsed since kernel boot (CLOCK_BOOTTIME, includes suspend time).
+pub fn read_uptime_secs() -> Option<u64> {
+    let s = fs::read_to_string("/proc/uptime").ok()?;
+    let secs: f64 = s.split_whitespace().next()?.parse().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs as u64)
+    } else {
+        None
+    }
+}
+
+/// Read null-separated arguments from `/proc/<pid>/cmdline`.
+pub fn read_cmdline(pid: u32) -> Option<Vec<String>> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let args: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if args.is_empty() {
+        None
+    } else {
+        Some(args)
+    }
 }
 
 pub fn hostname() -> String {
@@ -174,12 +204,14 @@ pub fn read_procs() -> Vec<ProcStat> {
         if f.len() < 22 {
             continue;
         }
-        // f[0] = field 3 (state) -> utime=f[11], stime=f[12], rss=f[21]
+        // f[0] = field 3 (state) -> utime=f[11], stime=f[12], starttime=f[19], rss=f[21]
         let utime: u64 = f[11].parse().unwrap_or(0);
         let stime: u64 = f[12].parse().unwrap_or(0);
+        let start_ticks: u64 = f[19].parse().unwrap_or(0);
         let rss: u64 = f[21].parse().unwrap_or(0);
         out.push(ProcStat {
             pid,
+            start_ticks,
             name,
             ticks: utime + stime,
             rss_kb: rss * page_kb,

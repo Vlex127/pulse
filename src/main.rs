@@ -141,6 +141,23 @@ fn cmd_status(cfg: Config) {
         down as f64 / 1_048_576.0,
         up as f64 / 1_048_576.0
     );
+    if let Some(up_secs) = sys::read_uptime_secs() {
+        println!("boot uptime:   {}", fmt_ago(up_secs as i64));
+    }
+    if let Ok((reason, restarts, failures, suspends)) = conn.query_row(
+        "SELECT end_reason, daemon_restarts, daemon_failures, suspend_count
+         FROM boots ORDER BY id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+    ) {
+        println!(
+            "boot state:    {reason} (restarts: {restarts}, failures: {failures}, suspends: {suspends})"
+        );
+    }
+    let proc_ev: i64 = conn
+        .query_row("SELECT COUNT(*) FROM proc_events", [], |r| r.get(0))
+        .unwrap_or(0);
+    println!("proc events:   {proc_ev}");
     println!("smtp ready:    {}", cfg.mail_ready());
 }
 

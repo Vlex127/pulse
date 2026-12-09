@@ -1,7 +1,9 @@
-use rusqlite::{params, Connection, ErrorCode, OpenFlags, Result};
+use rusqlite::{params, Connection, ErrorCode, Result};
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
+
+pub const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS samples (
@@ -80,6 +82,69 @@ fn init(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
     conn.execute_batch(SCHEMA)?;
+    migrate(conn)?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    if ver < 1 {
+        let txn = conn.unchecked_transaction()?;
+        txn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS boots (
+              id INTEGER PRIMARY KEY,
+              boot_id TEXT NOT NULL UNIQUE,
+              kernel_boot_ts INTEGER NOT NULL,
+              first_seen_ts INTEGER NOT NULL,
+              last_seen_ts INTEGER NOT NULL,
+              ended_ts INTEGER,
+              end_reason TEXT NOT NULL,
+              daemon_restarts INTEGER NOT NULL DEFAULT 0,
+              daemon_failures INTEGER NOT NULL DEFAULT 0,
+              suspend_count INTEGER NOT NULL DEFAULT 0,
+              suspend_secs INTEGER NOT NULL DEFAULT 0,
+              detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_boots_boot_id ON boots(boot_id);
+            CREATE TABLE IF NOT EXISTS monitoring_gaps (
+              id INTEGER PRIMARY KEY,
+              start_ts INTEGER NOT NULL,
+              end_ts INTEGER NOT NULL,
+              duration_secs INTEGER NOT NULL,
+              boot_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              detail TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gaps_ts ON monitoring_gaps(start_ts, end_ts);
+            CREATE TABLE IF NOT EXISTS proc_events (
+              id INTEGER PRIMARY KEY,
+              ts INTEGER NOT NULL,
+              boot_id TEXT NOT NULL,
+              pid INTEGER NOT NULL,
+              proc_start_ticks INTEGER NOT NULL,
+              name TEXT NOT NULL,
+              raw_name TEXT NOT NULL,
+              identity TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              cpu REAL NOT NULL,
+              rss_kb INTEGER NOT NULL,
+              prev_rss_kb INTEGER,
+              duration_secs INTEGER,
+              detail TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_proc_events_ts ON proc_events(ts);
+            CREATE INDEX IF NOT EXISTS idx_proc_events_name_ts ON proc_events(name, ts);
+            CREATE INDEX IF NOT EXISTS idx_spikes_ts ON spikes(ts);
+            CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+            PRAGMA user_version = 1;
+            ",
+        )?;
+        txn.commit()?;
+    }
     Ok(())
 }
 
@@ -141,15 +206,133 @@ pub fn insert_spike(conn: &Connection, ts: i64, reason: &str, detail: &str) -> R
     Ok(())
 }
 
+pub fn insert_gap(
+    conn: &Connection,
+    start_ts: i64,
+    end_ts: i64,
+    boot_id: &str,
+    kind: &str,
+    detail: &str,
+) -> Result<()> {
+    let dur = (end_ts - start_ts).max(0);
+    conn.execute(
+        "INSERT INTO monitoring_gaps(start_ts,end_ts,duration_secs,boot_id,kind,detail)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![start_ts, end_ts, dur, boot_id, kind, detail],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_proc_event(
+    conn: &Connection,
+    ts: i64,
+    boot_id: &str,
+    pid: u32,
+    proc_start_ticks: u64,
+    name: &str,
+    raw_name: &str,
+    identity: &str,
+    kind: &str,
+    cpu: f64,
+    rss_kb: u64,
+    prev_rss_kb: Option<u64>,
+    duration_secs: Option<i64>,
+    detail: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO proc_events(ts,boot_id,pid,proc_start_ticks,name,raw_name,identity,kind,cpu,rss_kb,prev_rss_kb,duration_secs,detail)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![
+            ts,
+            boot_id,
+            pid as i64,
+            proc_start_ticks as i64,
+            name,
+            raw_name,
+            identity,
+            kind,
+            cpu,
+            rss_kb as i64,
+            prev_rss_kb.map(|v| v as i64),
+            duration_secs,
+            detail
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn prune(conn: &Connection, days: i64) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let cut = now - days * 86_400;
+    let long_cut = now - days * 3 * 86_400;
     conn.execute("DELETE FROM samples WHERE ts < ?1", params![cut])?;
     conn.execute("DELETE FROM top_procs WHERE ts < ?1", params![cut])?;
-    conn.execute("DELETE FROM spikes WHERE ts < ?1", params![now - days * 3 * 86_400])?;
+    conn.execute("DELETE FROM spikes WHERE ts < ?1", params![long_cut])?;
+    conn.execute("DELETE FROM monitoring_gaps WHERE end_ts < ?1", params![long_cut])?;
+    conn.execute("DELETE FROM proc_events WHERE ts < ?1", params![long_cut])?;
     conn.execute(
         "DELETE FROM outbox WHERE sent_ts IS NOT NULL AND sent_ts < ?1",
         params![cut],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+pub fn init_for_test(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    migrate(conn)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_db_migrates_to_v1() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        for table in ["samples", "boots", "monitoring_gaps", "proc_events"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_v0_preserving_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+             VALUES (1700000000, 12.5, 45.0, 0.0, 0.8, 52.0, 1000, 500)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES ('clean_shutdown','1'),('boot_id','old-boot')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO net_daily(day,rx,tx,updated_ts) VALUES ('2026-11-28', 1234, 5678, 1700000000)",
+            [],
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let cpu: f64 = conn
+            .query_row("SELECT cpu FROM samples WHERE ts=1700000000", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cpu, 12.5);
+        assert_eq!(meta_get(&conn, "boot_id").as_deref(), Some("old-boot"));
+        assert_eq!(daily_usage(&conn, "2026-11-28"), (1234, 5678));
+    }
 }

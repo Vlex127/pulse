@@ -148,6 +148,28 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
         "SELECT ts,reason,detail FROM spikes WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts LIMIT 25",
         day,
     )?;
+    let recorded_gaps: Vec<(i64, i64, i64, String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT start_ts,end_ts,duration_secs,kind,detail FROM monitoring_gaps
+             WHERE date(end_ts,'unixepoch','localtime')=?1 ORDER BY end_ts LIMIT 20",
+        )?;
+        let v = st
+            .query_map(params![day], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
+    let proc_events: Vec<(i64, String, String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT ts,kind,identity,detail FROM proc_events
+             WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts DESC LIMIT 20",
+        )?;
+        let v = st
+            .query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
     let mut all_cpu = group::merge(proc_rows(
         conn,
         "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
@@ -264,8 +286,35 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
     style::table_close(&mut h);
 
     h3(&mut h, "Monitoring gaps");
-    if gaps.is_empty() {
+    if recorded_gaps.is_empty() && gaps.is_empty() {
         style::note(&mut h, "No gaps, the daemon was awake the whole day.", style::GOOD);
+    } else if !recorded_gaps.is_empty() {
+        let _ = write!(
+            h,
+            "<ul style=\"margin:0;padding-left:18px;font-size:13px;color:{}\">",
+            style::INK
+        );
+        for (a, b, dur, kind, detail) in recorded_gaps.iter().take(12) {
+            let label = match kind.as_str() {
+                "suspend" => "suspended",
+                "system_crash" => "system crash",
+                "daemon_failure" => "daemon failure",
+                "daemon_stopped" => "daemon stopped",
+                "clean_shutdown" => "powered off",
+                "stall" => "collector stall",
+                other => other,
+            };
+            let _ = write!(
+                h,
+                "<li style=\"padding:2px 0\">{} &rarr; {} ({} min) &mdash; <b>{}</b>: {}</li>",
+                clock(*a),
+                clock(*b),
+                (dur / 60).max(1),
+                esc(label),
+                esc(detail)
+            );
+        }
+        h.push_str("</ul>");
     } else {
         let _ = write!(
             h,
@@ -282,6 +331,19 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
             );
         }
         h.push_str("</ul>");
+    }
+
+    if !proc_events.is_empty() {
+        h3(&mut h, &format!("Process lifecycle ({})", proc_events.len()));
+        style::table_open(&mut h);
+        for (ts, kind, identity, detail) in proc_events.iter().rev() {
+            kv(
+                &mut h,
+                &format!("{} · {} · {}", clock(*ts), kind, identity),
+                detail,
+            );
+        }
+        style::table_close(&mut h);
     }
 
     h3(&mut h, &format!("Spikes ({})", spikes.len()));
