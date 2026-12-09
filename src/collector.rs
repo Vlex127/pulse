@@ -1,4 +1,4 @@
-use crate::{config::Config, crash, db, group, sys};
+use crate::{baseline, config::Config, crash, db, group, sys};
 use chrono::{DateTime, Local};
 use rusqlite::{params, Connection};
 use std::cmp::Ordering as Cmp;
@@ -23,12 +23,27 @@ struct TrackedProc {
     last_growth_ts: i64,
 }
 
+struct AppAccum {
+    samples: i64,
+    rss_sum_kb: i64,
+    rss_max_kb: i64,
+    cpu_sum: f64,
+    cpu_max: f64,
+}
+
 struct State {
     boot_id: String,
     prev_cpu: Option<sys::CpuTimes>,
     prev_procs: HashMap<(u32, u64), u64>,
     tracked_procs: HashMap<(u32, u64), TrackedProc>,
     group_rss_baseline: HashMap<String, (u64, i64)>,
+    app_accum_hour: i64,
+    app_accum: HashMap<String, AppAccum>,
+    last_app_flush: i64,
+    baselines: baseline::BaselineCache,
+    last_baseline_refresh: i64,
+    anomaly_streaks: HashMap<String, u32>,
+    last_anomaly_ts: HashMap<String, i64>,
     prev_net: (u64, u64),
     prev_time: Instant,
     prev_ts: i64,
@@ -70,6 +85,7 @@ pub fn run(cfg: &Config, running: Arc<AtomicBool>) -> rusqlite::Result<()> {
 
     // Reached on SIGTERM/SIGINT => this is how we tell "clean stop" from "crash".
     let end_ts = chrono::Utc::now().timestamp();
+    let _ = flush_app_hourly(&mut conn, &mut st);
     let _ = crash::finish_boot_session(&conn, &st.boot_id, end_ts);
     db::meta_set(&conn, "clean_shutdown", "1")?;
     eprintln!("[pulse] collector stopped cleanly");
@@ -112,6 +128,13 @@ fn init_state(boot_id: String, now_ts: i64, initial_procs: &[sys::ProcStat]) -> 
         prev_procs,
         tracked_procs,
         group_rss_baseline,
+        app_accum_hour: now_ts - now_ts.rem_euclid(3600),
+        app_accum: HashMap::new(),
+        last_app_flush: now_ts,
+        baselines: baseline::BaselineCache::default(),
+        last_baseline_refresh: 0,
+        anomaly_streaks: HashMap::new(),
+        last_anomaly_ts: HashMap::new(),
         prev_net: sys::read_net(),
         prev_time: Instant::now(),
         prev_ts: now_ts,
@@ -208,12 +231,13 @@ fn tick(cfg: &Config, conn: &mut Connection, st: &mut State) -> rusqlite::Result
     // --- per-process CPU (summed by name, 100% = one full core) & lifecycle ---
     let procs = sys::read_procs();
     let by_name = update_process_lifecycle(conn, cfg, st, &procs, ts, dt, sys::read_cmdline);
+    record_app_hourly(conn, st, &by_name, ts);
 
     // keep top 5 by CPU + top 3 by RAM (so memory hogs show up even when idle)
-    let mut all: Vec<(String, f64, u64)> = by_name.into_iter().map(|(n, (c, r))| (n, c, r)).collect();
+    let mut all: Vec<(String, f64, u64)> = by_name.iter().map(|(n, &(c, r))| (n.clone(), c, r)).collect();
     all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Cmp::Equal));
     let mut top: Vec<(String, f64, u64)> = all.iter().take(5).cloned().collect();
-    all.sort_by(|a, b| b.2.cmp(&a.2));
+    all.sort_by_key(|a| std::cmp::Reverse(a.2));
     for m in all.into_iter().take(3) {
         if !top.iter().any(|t| t.0 == m.0) {
             top.push(m);
@@ -271,7 +295,181 @@ fn tick(cfg: &Config, conn: &mut Connection, st: &mut State) -> rusqlite::Result
         db::insert_spike(conn, ts, &reasons.join(", "), &fmt_top(&top))?;
         st.last_spike = ts;
     }
+
+    // --- intelligent anomaly detection against rolling MAD baselines ---
+    if ts - st.last_baseline_refresh >= 3600 {
+        if let Ok(cache) = baseline::load_baselines(conn, ts, 14, 6, 12) {
+            st.baselines = cache;
+        }
+        st.last_baseline_refresh = ts;
+    }
+    detect_anomalies(conn, st, ts, &by_name, &top, &mem, load, temp);
+
     Ok(())
+}
+
+fn record_app_hourly(
+    conn: &mut Connection,
+    st: &mut State,
+    by_name: &HashMap<String, (f64, u64)>,
+    ts: i64,
+) {
+    let hour_ts = ts - ts.rem_euclid(3600);
+    if hour_ts != st.app_accum_hour {
+        let _ = flush_app_hourly(conn, st);
+        st.app_accum_hour = hour_ts;
+        st.last_app_flush = ts;
+    }
+    for (name, &(cpu, rss_kb)) in by_name {
+        if rss_kb < 16_384 && cpu < 0.5 {
+            continue;
+        }
+        let e = st.app_accum.entry(name.clone()).or_insert(AppAccum {
+            samples: 0,
+            rss_sum_kb: 0,
+            rss_max_kb: 0,
+            cpu_sum: 0.0,
+            cpu_max: 0.0,
+        });
+        e.samples += 1;
+        e.rss_sum_kb += rss_kb as i64;
+        e.rss_max_kb = e.rss_max_kb.max(rss_kb as i64);
+        e.cpu_sum += cpu;
+        e.cpu_max = e.cpu_max.max(cpu);
+    }
+    if ts - st.last_app_flush >= 60 {
+        let _ = flush_app_hourly(conn, st);
+        st.last_app_flush = ts;
+    }
+}
+
+fn flush_app_hourly(conn: &mut Connection, st: &mut State) -> rusqlite::Result<()> {
+    if st.app_accum.is_empty() {
+        return Ok(());
+    }
+    let txn = conn.transaction()?;
+    for (name, acc) in st.app_accum.drain() {
+        db::upsert_app_hourly(
+            &txn,
+            st.app_accum_hour,
+            &name,
+            acc.samples,
+            acc.rss_sum_kb,
+            acc.rss_max_kb,
+            acc.cpu_sum,
+            acc.cpu_max,
+        )?;
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_anomalies(
+    conn: &Connection,
+    st: &mut State,
+    ts: i64,
+    by_name: &HashMap<String, (f64, u64)>,
+    top: &[(String, f64, u64)],
+    mem: &sys::Mem,
+    load: f64,
+    temp: Option<f64>,
+) {
+    const COOLDOWN_SECS: i64 = 14_400; // 4 hours per anomaly subject
+
+    // 1) Per-app RAM anomalies (3 consecutive ticks to ignore short blips)
+    let mut active_app_keys: HashSet<String> = HashSet::new();
+    for (name, &(_cpu, rss_kb)) in by_name {
+        let Some(base) = st.baselines.apps.get(name) else {
+            continue;
+        };
+        let obs_mb = rss_kb as f64 / 1024.0;
+        let thresh = baseline::robust_threshold(&base.rss_mb, 4.0, 2.0, 1024.0, 0.0);
+        let key = format!("app:{name}:rss_mb");
+        if obs_mb >= thresh {
+            active_app_keys.insert(key.clone());
+            let streak = st.anomaly_streaks.entry(key.clone()).or_insert(0);
+            *streak += 1;
+            let last = st.last_anomaly_ts.get(&key).copied().unwrap_or(0);
+            if *streak >= 3 && ts - last >= COOLDOWN_SECS {
+                let z = baseline::modified_z_score(obs_mb, &base.rss_mb);
+                let detail = format!(
+                    "{name} RAM reached {:.1} GB ({:.0} MB) vs usual {:.1} GB median (±{:.0} MB MAD); system RAM {:.0}%, swap {:.0}%",
+                    obs_mb / 1024.0,
+                    obs_mb,
+                    base.rss_mb.median / 1024.0,
+                    base.rss_mb.mad,
+                    mem.mem_pct,
+                    mem.swap_pct
+                );
+                let _ = db::insert_anomaly(
+                    conn,
+                    ts,
+                    "app",
+                    name,
+                    "rss_mb",
+                    obs_mb,
+                    base.rss_mb.median,
+                    base.rss_mb.mad,
+                    z,
+                    &detail,
+                );
+                st.last_anomaly_ts.insert(key, ts);
+            }
+        }
+    }
+
+    // 2) System-level anomalies (6 consecutive ticks)
+    let top_summary = fmt_top(top);
+    let mut check_sys = |subject: &str,
+                         metric: &str,
+                         unit: &str,
+                         obs: f64,
+                         stat: Option<&baseline::RobustStat>,
+                         min_ratio: f64,
+                         min_abs: f64,
+                         floor: f64| {
+        let Some(stat) = stat else { return };
+        let thresh = baseline::robust_threshold(stat, 4.0, min_ratio, min_abs, floor);
+        let key = format!("sys:{subject}:{metric}");
+        if obs >= thresh {
+            active_app_keys.insert(key.clone());
+            let streak = st.anomaly_streaks.entry(key.clone()).or_insert(0);
+            *streak += 1;
+            let last = st.last_anomaly_ts.get(&key).copied().unwrap_or(0);
+            if *streak >= 6 && ts - last >= COOLDOWN_SECS {
+                let z = baseline::modified_z_score(obs, stat);
+                let detail = format!(
+                    "{subject} unusually high at {obs:.1}{unit} vs usual {med:.1}{unit} median (±{mad:.1}{unit} MAD); top: {top_summary}",
+                    med = stat.median,
+                    mad = stat.mad
+                );
+                let _ = db::insert_anomaly(
+                    conn,
+                    ts,
+                    "system",
+                    subject,
+                    metric,
+                    obs,
+                    stat.median,
+                    stat.mad,
+                    z,
+                    &detail,
+                );
+                st.last_anomaly_ts.insert(key, ts);
+            }
+        }
+    };
+
+    check_sys("RAM", "mem_pct", "%", mem.mem_pct, st.baselines.system.mem_pct.as_ref(), 1.35, 15.0, 75.0);
+    check_sys("Swap", "swap_pct", "%", mem.swap_pct, st.baselines.system.swap_pct.as_ref(), 2.0, 15.0, 25.0);
+    check_sys("Load", "load1", "", load, st.baselines.system.load1.as_ref(), 2.0, 2.0, 3.0);
+    if let Some(t) = temp {
+        check_sys("Temp", "temp_c", "°C", t, st.baselines.system.temp_c.as_ref(), 1.15, 10.0, 70.0);
+    }
+
+    // Reset streaks for subjects that returned below threshold
+    st.anomaly_streaks.retain(|k, _| active_app_keys.contains(k));
 }
 
 fn update_process_lifecycle<F>(
@@ -597,5 +795,88 @@ mod tests {
         assert_eq!(rows[0], ("start".into(), "Node".into(), "node (app/server.js)".into(), 300 * 1024));
         assert_eq!(rows[1], ("growth".into(), "Node".into(), "node (app/server.js)".into(), 650 * 1024));
         assert_eq!(rows[2], ("stop".into(), "Node".into(), "node (app/server.js)".into(), 650 * 1024));
+    }
+
+    #[test]
+    fn anomaly_detection_requires_persistence_and_respects_cooldown() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        let mut st = init_state("boot-1".into(), 36_000, &[]);
+        st.baselines.apps.insert(
+            "Firefox".into(),
+            baseline::AppBaseline {
+                rss_mb: baseline::RobustStat {
+                    median: 2048.0,
+                    mad: 120.0,
+                    samples: 24,
+                },
+                cpu_pct: baseline::RobustStat {
+                    median: 8.0,
+                    mad: 3.0,
+                    samples: 24,
+                },
+            },
+        );
+
+        let mut high = HashMap::new();
+        high.insert("Firefox".to_string(), (25.0, 7168 * 1024)); // 7 GB vs 2 GB median
+        let mut normal = HashMap::new();
+        normal.insert("Firefox".to_string(), (5.0, 2100 * 1024));
+        let top = vec![("Firefox".to_string(), 25.0, 7168 * 1024)];
+        let mem = sys::Mem {
+            mem_pct: 82.0,
+            swap_pct: 12.0,
+        };
+
+        // Single glitch tick -> reset by normal tick -> no anomaly
+        detect_anomalies(&conn, &mut st, 36_010, &high, &top, &mem, 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_020, &normal, &top, &mem, 1.5, Some(60.0));
+        let count0: i64 = conn
+            .query_row("SELECT COUNT(*) FROM anomalies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count0, 0);
+
+        // 3 consecutive ticks -> triggers 1 anomaly; 4th tick suppressed by 4h cooldown
+        detect_anomalies(&conn, &mut st, 36_030, &high, &top, &mem, 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_040, &high, &top, &mem, 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_050, &high, &top, &mem, 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_060, &high, &top, &mem, 1.5, Some(60.0));
+
+        let rows: Vec<(String, String, f64, f64)> = conn
+            .prepare("SELECT subject, metric, observed, baseline FROM anomalies")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "Firefox");
+        assert_eq!(rows[0].1, "rss_mb");
+        assert_eq!(rows[0].2, 7168.0);
+        assert_eq!(rows[0].3, 2048.0);
+    }
+
+    #[test]
+    fn app_hourly_accumulates_and_flushes_on_hour_rollover() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        let mut st = init_state("boot-1".into(), 3600, &[]);
+
+        let mut by_name = HashMap::new();
+        by_name.insert("zed-editor".to_string(), (2.0, 200 * 1024));
+        record_app_hourly(&mut conn, &mut st, &by_name, 3610);
+        record_app_hourly(&mut conn, &mut st, &by_name, 3620);
+        // Hour rolls over -> flushes hour 3600
+        record_app_hourly(&mut conn, &mut st, &by_name, 7200);
+
+        let (samples, rss_max): (i64, i64) = conn
+            .query_row(
+                "SELECT samples, rss_max_kb FROM app_hourly WHERE hour_ts=3600 AND name='zed-editor'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(samples, 2);
+        assert_eq!(rss_max, 200 * 1024);
     }
 }

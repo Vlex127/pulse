@@ -170,6 +170,16 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
+    let anomalies: Vec<(i64, String, String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT ts,scope,subject,detail FROM anomalies
+             WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts LIMIT 25",
+        )?;
+        let v = st
+            .query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
     let mut all_cpu = group::merge(proc_rows(
         conn,
         "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
@@ -364,6 +374,29 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
             let _ = writeln!(h, "{}  {}\n    {}", clock(*ts), esc(reason), esc(detail));
         }
         h.push_str("</div>");
+    }
+
+    if !anomalies.is_empty() {
+        h3(&mut h, &format!("Anomalies ({})", anomalies.len()));
+        style::table_open(&mut h);
+        for (ts, scope, subject, detail) in &anomalies {
+            kv(&mut h, &format!("{} · {scope} · {subject}", clock(*ts)), detail);
+        }
+        style::table_close(&mut h);
+    }
+
+    let incidents = build_incident_notes(&samples, &spikes, &anomalies, &proc_events);
+    if !incidents.is_empty() {
+        h3(&mut h, "What happened");
+        let _ = write!(
+            h,
+            "<ul style=\"margin:0;padding-left:18px;font-size:13px;color:{};line-height:1.5\">",
+            style::INK
+        );
+        for line in &incidents {
+            let _ = write!(h, "<li style=\"padding:2px 0\">{}</li>", esc(line));
+        }
+        h.push_str("</ul>");
     }
 
     h3(&mut h, "Who used your CPU · 100% = one core");
@@ -796,5 +829,138 @@ pub fn run_reporter(cfg: Config, running: Arc<AtomicBool>) {
         }
 
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn build_incident_notes(
+    samples: &[S],
+    spikes: &[(i64, String, String)],
+    anomalies: &[(i64, String, String, String)],
+    proc_events: &[(i64, String, String, String)],
+) -> Vec<String> {
+    let mut triggers: Vec<(i64, String, String)> = Vec::new();
+    for (ts, reason, detail) in spikes {
+        triggers.push((*ts, format!("{reason} spike detected"), detail.clone()));
+    }
+    for (ts, _scope, subject, detail) in anomalies {
+        triggers.push((*ts, format!("{subject} anomaly detected"), detail.clone()));
+    }
+    triggers.sort_by_key(|x| x.0);
+
+    let mut notes = Vec::new();
+    let mut last_cluster_ts: Option<i64> = None;
+
+    for (ts, headline, detail) in triggers {
+        if last_cluster_ts.is_some_and(|prev| ts - prev < 600) {
+            continue;
+        }
+        last_cluster_ts = Some(ts);
+
+        let mut parts = vec![format!("{} — {headline}", clock(ts))];
+
+        // Correlated process lifecycle events within ±5 minutes
+        for (pts, kind, identity, pdetail) in proc_events {
+            if (*pts - ts).abs() <= 300 && (kind == "growth" || kind == "start") {
+                parts.push(format!("{identity} {kind}: {pdetail}"));
+                if parts.len() >= 4 {
+                    break;
+                }
+            }
+        }
+
+        // Active apps from spike snapshot (fmt_top format: "name X% / Y MB; ...")
+        let mut active: Vec<String> = Vec::new();
+        for chunk in detail.split(';') {
+            let c = chunk.trim();
+            if let Some(pct_idx) = c.find('%') {
+                let before_pct = c[..pct_idx].trim();
+                let raw_name = before_pct
+                    .rsplit_once(' ')
+                    .map(|(nm, _)| nm.trim())
+                    .unwrap_or(before_pct);
+                let canon = group::canonical(raw_name);
+                if !canon.is_empty() && !active.contains(&canon) {
+                    active.push(canon);
+                }
+            }
+            if active.len() >= 3 {
+                break;
+            }
+        }
+        if detail.contains(" / ") && !active.is_empty() {
+            parts.push(format!("{} were active", active.join(", ")));
+        }
+
+        // Temperature & memory trend around trigger
+        let pre_temp: Vec<f64> = samples
+            .iter()
+            .filter(|s| s.ts >= ts - 300 && s.ts < ts - 30)
+            .filter_map(|s| s.temp)
+            .collect();
+        let win_temp_max = samples
+            .iter()
+            .filter(|s| (s.ts - ts).abs() <= 180)
+            .filter_map(|s| s.temp)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !pre_temp.is_empty() && win_temp_max.is_finite() {
+            let pre_avg = pre_temp.iter().sum::<f64>() / pre_temp.len() as f64;
+            if win_temp_max - pre_avg >= 5.0 {
+                parts.push(format!(
+                    "temperature increased ({pre_avg:.0}°C to {win_temp_max:.0}°C)"
+                ));
+            }
+        }
+
+        let post_mem: Vec<f64> = samples
+            .iter()
+            .filter(|s| s.ts > ts && s.ts <= ts + 600)
+            .map(|s| s.mem)
+            .collect();
+        if !post_mem.is_empty() {
+            let post_avg = post_mem.iter().sum::<f64>() / post_mem.len() as f64;
+            if post_avg >= 75.0 {
+                parts.push(format!(
+                    "memory pressure remained elevated afterward ({post_avg:.0}% avg)"
+                ));
+            }
+        }
+
+        notes.push(parts.join("; "));
+        if notes.len() >= 8 {
+            break;
+        }
+    }
+    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incident_notes_correlate_spike_temp_and_post_memory() {
+        let samples = vec![
+            S { ts: 1000, cpu: 15.0, mem: 55.0, swap: 0.0, load: 1.0, temp: Some(58.0), rx: 0, tx: 0 },
+            S { ts: 1180, cpu: 92.0, mem: 80.0, swap: 5.0, load: 4.0, temp: Some(79.0), rx: 0, tx: 0 },
+            S { ts: 1300, cpu: 20.0, mem: 82.0, swap: 5.0, load: 1.5, temp: Some(66.0), rx: 0, tx: 0 },
+        ];
+        let spikes = vec![(
+            1180,
+            "CPU 92%".into(),
+            "opencode 140% / 3600 MB; node 45% / 900 MB; Isolated Web Co 24% / 4760 MB".into(),
+        )];
+        let proc_events = vec![(
+            1170,
+            "growth".into(),
+            "Firefox".into(),
+            "Memory grew 2000 MB -> 4500 MB (+2500 MB)".into(),
+        )];
+        let notes = build_incident_notes(&samples, &spikes, &[], &proc_events);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("CPU 92% spike detected"));
+        assert!(notes[0].contains("Firefox growth"));
+        assert!(notes[0].contains("opencode, Node, Firefox were active"));
+        assert!(notes[0].contains("temperature increased (58°C to 79°C)"));
+        assert!(notes[0].contains("memory pressure remained elevated afterward (82% avg)"));
     }
 }

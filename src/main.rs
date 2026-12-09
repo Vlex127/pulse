@@ -157,7 +157,11 @@ fn cmd_status(cfg: Config) {
     let proc_ev: i64 = conn
         .query_row("SELECT COUNT(*) FROM proc_events", [], |r| r.get(0))
         .unwrap_or(0);
+    let anomalies: i64 = conn
+        .query_row("SELECT COUNT(*) FROM anomalies", [], |r| r.get(0))
+        .unwrap_or(0);
     println!("proc events:   {proc_ev}");
+    println!("anomalies:     {anomalies}");
     println!("smtp ready:    {}", cfg.mail_ready());
 }
 

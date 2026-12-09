@@ -3,7 +3,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS samples (
@@ -145,6 +145,40 @@ fn migrate(conn: &Connection) -> Result<()> {
         )?;
         txn.commit()?;
     }
+    if ver < 2 {
+        let txn = conn.unchecked_transaction()?;
+        txn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS app_hourly (
+              hour_ts INTEGER NOT NULL,
+              name TEXT NOT NULL,
+              samples INTEGER NOT NULL,
+              rss_sum_kb INTEGER NOT NULL,
+              rss_max_kb INTEGER NOT NULL,
+              cpu_sum REAL NOT NULL,
+              cpu_max REAL NOT NULL,
+              PRIMARY KEY (hour_ts, name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_hourly_name ON app_hourly(name, hour_ts);
+            CREATE TABLE IF NOT EXISTS anomalies (
+              id INTEGER PRIMARY KEY,
+              ts INTEGER NOT NULL,
+              scope TEXT NOT NULL,
+              subject TEXT NOT NULL,
+              metric TEXT NOT NULL,
+              observed REAL NOT NULL,
+              baseline REAL NOT NULL,
+              mad REAL NOT NULL,
+              z_score REAL NOT NULL,
+              detail TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(ts);
+            CREATE INDEX IF NOT EXISTS idx_anomalies_subject_ts ON anomalies(subject, ts);
+            PRAGMA user_version = 2;
+            ",
+        )?;
+        txn.commit()?;
+    }
     Ok(())
 }
 
@@ -262,6 +296,52 @@ pub fn insert_proc_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_app_hourly(
+    conn: &Connection,
+    hour_ts: i64,
+    name: &str,
+    samples: i64,
+    rss_sum_kb: i64,
+    rss_max_kb: i64,
+    cpu_sum: f64,
+    cpu_max: f64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_hourly(hour_ts,name,samples,rss_sum_kb,rss_max_kb,cpu_sum,cpu_max)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(hour_ts,name) DO UPDATE SET
+           samples=app_hourly.samples + excluded.samples,
+           rss_sum_kb=app_hourly.rss_sum_kb + excluded.rss_sum_kb,
+           rss_max_kb=MAX(app_hourly.rss_max_kb, excluded.rss_max_kb),
+           cpu_sum=app_hourly.cpu_sum + excluded.cpu_sum,
+           cpu_max=MAX(app_hourly.cpu_max, excluded.cpu_max)",
+        params![hour_ts, name, samples, rss_sum_kb, rss_max_kb, cpu_sum, cpu_max],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_anomaly(
+    conn: &Connection,
+    ts: i64,
+    scope: &str,
+    subject: &str,
+    metric: &str,
+    observed: f64,
+    baseline: f64,
+    mad: f64,
+    z_score: f64,
+    detail: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO anomalies(ts,scope,subject,metric,observed,baseline,mad,z_score,detail)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![ts, scope, subject, metric, observed, baseline, mad, z_score, detail],
+    )?;
+    Ok(())
+}
+
 pub fn prune(conn: &Connection, days: i64) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let cut = now - days * 86_400;
@@ -271,6 +351,8 @@ pub fn prune(conn: &Connection, days: i64) -> Result<()> {
     conn.execute("DELETE FROM spikes WHERE ts < ?1", params![long_cut])?;
     conn.execute("DELETE FROM monitoring_gaps WHERE end_ts < ?1", params![long_cut])?;
     conn.execute("DELETE FROM proc_events WHERE ts < ?1", params![long_cut])?;
+    conn.execute("DELETE FROM app_hourly WHERE hour_ts < ?1", params![long_cut])?;
+    conn.execute("DELETE FROM anomalies WHERE ts < ?1", params![long_cut])?;
     conn.execute(
         "DELETE FROM outbox WHERE sent_ts IS NOT NULL AND sent_ts < ?1",
         params![cut],
@@ -290,12 +372,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_db_migrates_to_v1() {
+    fn fresh_db_migrates_to_latest() {
         let conn = Connection::open_in_memory().unwrap();
         init(&conn).unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        for table in ["samples", "boots", "monitoring_gaps", "proc_events"] {
+        for table in [
+            "samples",
+            "boots",
+            "monitoring_gaps",
+            "proc_events",
+            "app_hourly",
+            "anomalies",
+        ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
@@ -334,5 +423,47 @@ mod tests {
         assert_eq!(cpu, 12.5);
         assert_eq!(meta_get(&conn, "boot_id").as_deref(), Some("old-boot"));
         assert_eq!(daily_usage(&conn, "2026-11-28"), (1234, 5678));
+    }
+
+    #[test]
+    fn migrates_v1_to_v2_preserving_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE boots (
+              id INTEGER PRIMARY KEY, boot_id TEXT NOT NULL UNIQUE, kernel_boot_ts INTEGER NOT NULL,
+              first_seen_ts INTEGER NOT NULL, last_seen_ts INTEGER NOT NULL, ended_ts INTEGER,
+              end_reason TEXT NOT NULL, daemon_restarts INTEGER NOT NULL DEFAULT 0,
+              daemon_failures INTEGER NOT NULL DEFAULT 0, suspend_count INTEGER NOT NULL DEFAULT 0,
+              suspend_secs INTEGER NOT NULL DEFAULT 0, detail TEXT
+            );
+            CREATE TABLE monitoring_gaps (
+              id INTEGER PRIMARY KEY, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL,
+              duration_secs INTEGER NOT NULL, boot_id TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
+            );
+            CREATE TABLE proc_events (
+              id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, boot_id TEXT NOT NULL, pid INTEGER NOT NULL,
+              proc_start_ticks INTEGER NOT NULL, name TEXT NOT NULL, raw_name TEXT NOT NULL,
+              identity TEXT NOT NULL, kind TEXT NOT NULL, cpu REAL NOT NULL, rss_kb INTEGER NOT NULL,
+              prev_rss_kb INTEGER, duration_secs INTEGER, detail TEXT NOT NULL
+            );
+            INSERT INTO boots(boot_id,kernel_boot_ts,first_seen_ts,last_seen_ts,end_reason)
+            VALUES ('b1', 1000, 1005, 2000, 'clean_shutdown');
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let reason: String = conn
+            .query_row("SELECT end_reason FROM boots WHERE boot_id='b1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason, "clean_shutdown");
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM app_hourly", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0);
     }
 }
