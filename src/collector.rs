@@ -699,26 +699,7 @@ mod tests {
     use super::*;
 
     fn test_cfg() -> Config {
-        Config {
-            db_path: std::path::PathBuf::from(":memory:"),
-            sample_secs: 10,
-            retention_days: 30,
-            summary_retention_days: 365,
-            cpu_spike: 90.0,
-            mem_spike: 90.0,
-            temp_spike: 85.0,
-            data_alert_gb: 5.0,
-            proc_min_life_secs: 60,
-            proc_rss_mb: 256,
-            proc_cpu_pct: 35.0,
-            proc_growth_mb: 256,
-            proc_growth_pct: 50.0,
-            smtp_host: "smtp.gmail.com".into(),
-            smtp_pass: None,
-            mail_from: None,
-            mail_to: None,
-            smtp_user: None,
-        }
+        Config::for_test()
     }
 
     #[test]

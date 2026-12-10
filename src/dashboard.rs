@@ -123,12 +123,12 @@ pub fn resolve_range(conn: &Connection, spec: &str) -> Result<(i64, i64, String)
     }
 }
 
-/// Build a self-contained interactive HTML dashboard for the requested range.
-pub fn build_dashboard(
+/// Build raw JSON payload for a requested range (used by both static export and `pulse serve`).
+pub fn build_payload_json(
     conn: &Connection,
     cfg: &Config,
     range_spec: &str,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String, String)>, String> {
     let (start_ts, end_ts, label) = resolve_range(conn, range_spec)?;
     let span = (end_ts - start_ts).max(1);
     let bucket_secs: i64 = if span <= 86_400 {
@@ -138,7 +138,8 @@ pub fn build_dashboard(
     };
 
     let series = load_series(conn, start_ts, end_ts, bucket_secs).map_err(|e| e.to_string())?;
-    let day_summaries = load_summary_fallback(conn, start_ts, end_ts, &series).map_err(|e| e.to_string())?;
+    let day_summaries =
+        load_summary_fallback(conn, start_ts, end_ts, &series).map_err(|e| e.to_string())?;
     if series.is_empty() && day_summaries.is_empty() {
         return Ok(None);
     }
@@ -149,7 +150,8 @@ pub fn build_dashboard(
     let gaps = load_gaps(conn, start_ts, end_ts).map_err(|e| e.to_string())?;
     let boots = load_boots(conn).map_err(|e| e.to_string())?;
     let proc_events = load_proc_events(conn, start_ts, end_ts).map_err(|e| e.to_string())?;
-    let snapshots = load_proc_snapshots(conn, start_ts, end_ts, bucket_secs).map_err(|e| e.to_string())?;
+    let snapshots =
+        load_proc_snapshots(conn, start_ts, end_ts, bucket_secs).map_err(|e| e.to_string())?;
 
     let host = sys::hostname();
     let all_points: Vec<SeriesPoint> = if !series.is_empty() {
@@ -173,7 +175,47 @@ pub fn build_dashboard(
         &proc_events,
         &snapshots,
     );
+    Ok(Some((host, label, data_json)))
+}
 
+/// Build an exact inspection JSON snapshot around `ts` for `pulse serve` (`/api/inspect`).
+pub fn build_inspect_json(conn: &Connection, ts: i64) -> String {
+    let procs = nearest_top_procs(conn, ts);
+    let proc_events = load_proc_events(conn, ts - 300, ts + 300).unwrap_or_default();
+    let mut j = String::from("{\"ts\":");
+    let _ = write!(j, "{ts},\"procs\":");
+    push_procs_json(&mut j, &procs);
+    j.push_str(",\"proc_events\":[");
+    for (i, p) in proc_events.iter().take(8).enumerate() {
+        if i > 0 {
+            j.push(',');
+        }
+        let _ = write!(
+            j,
+            "{{\"ts\":{},\"pid\":{},\"name\":{},\"identity\":{},\"kind\":{},\"cpu\":{},\"rss_mb\":{},\"detail\":{}}}",
+            p.ts,
+            p.pid,
+            json_escape(&p.name),
+            json_escape(&p.identity),
+            json_escape(&p.kind),
+            json_num(p.cpu),
+            p.rss_mb,
+            json_escape(&p.detail)
+        );
+    }
+    j.push_str("]}");
+    j
+}
+
+/// Build a self-contained interactive HTML dashboard for the requested range.
+pub fn build_dashboard(
+    conn: &Connection,
+    cfg: &Config,
+    range_spec: &str,
+) -> Result<Option<(String, String)>, String> {
+    let Some((host, label, data_json)) = build_payload_json(conn, cfg, range_spec)? else {
+        return Ok(None);
+    };
     let html = render_html(&host, &label, &data_json);
     Ok(Some((format!("pulse dashboard · {host} · {label}"), html)))
 }
@@ -815,6 +857,16 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
       <div class="meta" id="metaLine"></div>
     </div>
     <div class="controls">
+      <span id="liveControls" style="display:none;gap:6px;align-items:center">
+        <select id="rangeSelect" onchange="loadRange(this.value)">
+          <option value="24h">24h</option>
+          <option value="7d">7d</option>
+          <option value="30d">30d</option>
+          <option value="90d">90d</option>
+          <option value="all">all</option>
+        </select>
+        <button onclick="loadRange(document.getElementById('rangeSelect').value)">Refresh</button>
+      </span>
       <button id="zoomOutBtn" onclick="resetZoom()">Reset zoom</button>
       <button onclick="zoomLastHours(6)">Last 6h</button>
       <button onclick="zoomLastHours(1)">Last 1h</button>
@@ -875,7 +927,8 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
 
 <script id="pulse-data" type="application/json">{data_json}</script>
 <script>
-const D = JSON.parse(document.getElementById('pulse-data').textContent);
+let D = JSON.parse(document.getElementById('pulse-data').textContent);
+const IS_LIVE = window.location.protocol === 'http:' || window.location.protocol === 'https:';
 // Series row format: [ts, cpu_avg, cpu_max, mem_avg, mem_max, swap_avg, swap_max, load_avg, temp_avg, temp_max]
 const vis = {{ cpu: true, mem: true, swap: true, temp: true, load: false }};
 let showMarkers = true;
@@ -1120,6 +1173,23 @@ function inspectMoment(ts, explicitSpike, explicitAnomaly, explicitEvent) {{
     html += `<div class="mono" style="font-size:11px;color:var(--muted)">${{esc(spike.detail)}}</div>`;
   }}
   document.getElementById('inspectorBody').innerHTML = html;
+
+  if (IS_LIVE && !procs.length) {{
+    fetch('/api/inspect?ts=' + encodeURIComponent(ts))
+      .then(r => r.ok ? r.json() : null)
+      .then(res => {{
+        if (!res || selectedTs !== ts) return;
+        if (res.procs && res.procs.length) {{
+          let extra = `<div style="margin:8px 0 4px;font-size:12px;font-weight:500;color:var(--muted)">Active processes (exact snapshot)</div><table><tr><th>App</th><th class="num">CPU %</th><th class="num">RAM</th></tr>`;
+          for (const [n, c, m] of res.procs) {{
+            extra += `<tr><td>${{esc(n)}}</td><td class="num">${{c.toFixed(1)}}%</td><td class="num">${{m}} MB</td></tr>`;
+          }}
+          extra += '</table>';
+          document.getElementById('inspectorBody').insertAdjacentHTML('beforeend', extra);
+        }}
+      }})
+      .catch(() => {{}});
+  }}
 }}
 
 function renderEventList() {{
@@ -1273,6 +1343,30 @@ canvas.addEventListener('mousemove', e => {{
 canvas.addEventListener('mouseleave', () => {{ tip.style.display = 'none'; }});
 window.addEventListener('resize', drawChart);
 
+if (IS_LIVE) {{
+  const lc = document.getElementById('liveControls');
+  if (lc) lc.style.display = 'inline-flex';
+}}
+
+function loadRange(range) {{
+  if (!IS_LIVE) return;
+  fetch('/api/data?range=' + encodeURIComponent(range))
+    .then(r => r.ok ? r.json() : null)
+    .then(next => {{
+      if (!next) return;
+      D = next;
+      viewStart = D.start_ts;
+      viewEnd = D.end_ts;
+      selectedTs = null;
+      renderHeaderAndKpis();
+      renderEventList();
+      renderProcEvents();
+      renderBootsAndGaps();
+      drawChart();
+    }})
+    .catch(() => {{}});
+}}
+
 renderHeaderAndKpis();
 renderEventList();
 renderProcEvents();
@@ -1302,26 +1396,7 @@ mod tests {
     use crate::db;
 
     fn test_cfg() -> Config {
-        Config {
-            db_path: std::path::PathBuf::from(":memory:"),
-            sample_secs: 10,
-            retention_days: 30,
-            summary_retention_days: 365,
-            cpu_spike: 90.0,
-            mem_spike: 90.0,
-            temp_spike: 85.0,
-            data_alert_gb: 5.0,
-            proc_min_life_secs: 60,
-            proc_rss_mb: 256,
-            proc_cpu_pct: 35.0,
-            proc_growth_mb: 256,
-            proc_growth_pct: 50.0,
-            smtp_host: "smtp.gmail.com".into(),
-            smtp_pass: None,
-            mail_from: None,
-            mail_to: None,
-            smtp_user: None,
-        }
+        Config::for_test()
     }
 
     #[test]

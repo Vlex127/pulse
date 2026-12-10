@@ -1596,26 +1596,7 @@ mod tests {
             .unwrap();
         }
 
-        let cfg = Config {
-            db_path: std::path::PathBuf::from(":memory:"),
-            sample_secs: 10,
-            retention_days: 30,
-            summary_retention_days: 365,
-            cpu_spike: 90.0,
-            mem_spike: 90.0,
-            temp_spike: 85.0,
-            data_alert_gb: 5.0,
-            proc_min_life_secs: 60,
-            proc_rss_mb: 256,
-            proc_cpu_pct: 35.0,
-            proc_growth_mb: 256,
-            proc_growth_pct: 50.0,
-            smtp_host: "smtp.gmail.com".into(),
-            smtp_pass: None,
-            mail_from: None,
-            mail_to: None,
-            smtp_user: None,
-        };
+        let cfg = Config::for_test();
 
         let (subject, html) = build_week(&conn, &cfg, "2026-W49").unwrap().unwrap();
         assert!(subject.contains("2026-W49 weekly"));
@@ -1647,26 +1628,7 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = Config {
-            db_path: std::path::PathBuf::from(":memory:"),
-            sample_secs: 10,
-            retention_days: 30,
-            summary_retention_days: 365,
-            cpu_spike: 90.0,
-            mem_spike: 90.0,
-            temp_spike: 85.0,
-            data_alert_gb: 5.0,
-            proc_min_life_secs: 60,
-            proc_rss_mb: 256,
-            proc_cpu_pct: 35.0,
-            proc_growth_mb: 256,
-            proc_growth_pct: 50.0,
-            smtp_host: "smtp.gmail.com".into(),
-            smtp_pass: None,
-            mail_from: None,
-            mail_to: None,
-            smtp_user: None,
-        };
+        let cfg = Config::for_test();
         let (subject, html) = build_month(&conn, &cfg, "2026-10").unwrap().unwrap();
         assert!(subject.contains("2026-10 monthly"));
         assert!(html.contains("Firefox"));

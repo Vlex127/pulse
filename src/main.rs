@@ -7,6 +7,7 @@ mod db;
 mod group;
 mod mailer;
 mod report;
+mod serve;
 mod style;
 mod sys;
 
@@ -25,6 +26,7 @@ fn main() {
         Some("weekly-report") => cmd_weekly_report(cfg, args.get(1).cloned()),
         Some("monthly-report") => cmd_monthly_report(cfg, args.get(1).cloned()),
         Some("dashboard") => cmd_dashboard(cfg, args.get(1).cloned()),
+        Some("serve") => cmd_serve(cfg, args.get(1).cloned()),
         Some("test-mail") => cmd_test_mail(cfg),
         Some("status") => cmd_status(cfg),
         _ => {
@@ -35,6 +37,7 @@ fn main() {
                   pulse weekly-report [YYYY-Www]  print a week's intelligence HTML report (default: this week)\n  \
                   pulse monthly-report [YYYY-MM]  print a month's HTML report (default: this month)\n  \
                   pulse dashboard [RANGE]         export self-contained interactive HTML (24h|7d|30d|90d|all|YYYY-MM-DD)\n  \
+                  pulse serve [ADDR]              optional localhost web UI (default: 127.0.0.1:8080)\n  \
                   pulse test-mail                 send a test email using your SMTP settings\n  \
                  pulse status                    show DB stats and pending emails"
             );
@@ -135,6 +138,18 @@ fn cmd_dashboard(cfg: Config, range: Option<String>) {
             eprintln!("dashboard failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+fn cmd_serve(cfg: Config, addr: Option<String>) {
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = running.clone();
+        ctrlc::set_handler(move || r.store(false, Ordering::SeqCst)).expect("failed to set signal handler");
+    }
+    if let Err(e) = serve::run(&cfg, addr, running) {
+        eprintln!("serve failed: {e}");
+        std::process::exit(1);
     }
 }
 

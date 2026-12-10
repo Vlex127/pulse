@@ -16,6 +16,7 @@ pub struct Config {
     pub proc_cpu_pct: f64,
     pub proc_growth_mb: u64,
     pub proc_growth_pct: f64,
+    pub dashboard_addr: String,
     pub smtp_host: String,
     pub smtp_pass: Option<String>,
     pub mail_from: Option<String>,
@@ -98,6 +99,7 @@ impl Config {
             proc_cpu_pct: num("PROC_CPU_PCT", 35.0f64),
             proc_growth_mb: num("PROC_GROWTH_MB", 256u64),
             proc_growth_pct: num("PROC_GROWTH_PCT", 50.0f64),
+            dashboard_addr: var("DASHBOARD_ADDR").unwrap_or_else(|| "127.0.0.1:8080".into()),
             smtp_host: var("SMTP_HOST").unwrap_or_else(|| "smtp.gmail.com".into()),
             smtp_pass: var("SMTP_PASS"),
             mail_from: var("MAIL_FROM").or_else(|| smtp_user.clone()),
@@ -108,5 +110,30 @@ impl Config {
 
     pub fn mail_ready(&self) -> bool {
         self.smtp_user.is_some() && self.smtp_pass.is_some() && self.mail_to.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Config {
+            db_path: PathBuf::from(":memory:"),
+            sample_secs: 10,
+            retention_days: 30,
+            summary_retention_days: 365,
+            cpu_spike: 90.0,
+            mem_spike: 90.0,
+            temp_spike: 85.0,
+            data_alert_gb: 5.0,
+            proc_min_life_secs: 60,
+            proc_rss_mb: 256,
+            proc_cpu_pct: 35.0,
+            proc_growth_mb: 256,
+            proc_growth_pct: 50.0,
+            dashboard_addr: "127.0.0.1:8080".into(),
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_pass: None,
+            mail_from: None,
+            mail_to: None,
+            smtp_user: None,
+        }
     }
 }
