@@ -2,6 +2,7 @@ mod baseline;
 mod collector;
 mod config;
 mod crash;
+mod dashboard;
 mod db;
 mod group;
 mod mailer;
@@ -23,6 +24,7 @@ fn main() {
         Some("report") => cmd_report(cfg, args.get(1).cloned()),
         Some("weekly-report") => cmd_weekly_report(cfg, args.get(1).cloned()),
         Some("monthly-report") => cmd_monthly_report(cfg, args.get(1).cloned()),
+        Some("dashboard") => cmd_dashboard(cfg, args.get(1).cloned()),
         Some("test-mail") => cmd_test_mail(cfg),
         Some("status") => cmd_status(cfg),
         _ => {
@@ -32,6 +34,7 @@ fn main() {
                   pulse report [YYYY-MM-DD]       print a day's HTML report to stdout (default: today)\n  \
                   pulse weekly-report [YYYY-Www]  print a week's intelligence HTML report (default: this week)\n  \
                   pulse monthly-report [YYYY-MM]  print a month's HTML report (default: this month)\n  \
+                  pulse dashboard [RANGE]         export self-contained interactive HTML (24h|7d|30d|90d|all|YYYY-MM-DD)\n  \
                   pulse test-mail                 send a test email using your SMTP settings\n  \
                  pulse status                    show DB stats and pending emails"
             );
@@ -116,6 +119,22 @@ fn cmd_monthly_report(cfg: Config, month: Option<String>) {
         }
         Ok(None) => eprintln!("no samples for {month}"),
         Err(e) => eprintln!("monthly report failed: {e}"),
+    }
+}
+
+fn cmd_dashboard(cfg: Config, range: Option<String>) {
+    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let range = range.unwrap_or_else(|| "24h".to_string());
+    match dashboard::build_dashboard(&conn, &cfg, &range) {
+        Ok(Some((title, html))) => {
+            eprintln!("Dashboard: {title}");
+            println!("{html}");
+        }
+        Ok(None) => eprintln!("no samples for range {range}"),
+        Err(e) => {
+            eprintln!("dashboard failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
