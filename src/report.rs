@@ -1,7 +1,8 @@
 use crate::{baseline, config::Config, db, group, mailer, style, sys};
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Local, NaiveDate, Timelike, Weekday};
 use rusqlite::{params, Connection};
 use std::cmp::Ordering as Cmp;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -470,6 +471,7 @@ pub fn build_month(
     cfg: &Config,
     month: &str,
 ) -> rusqlite::Result<Option<(String, String)>> {
+    let _ = db::ensure_daily_summaries(conn, cfg.sample_secs);
     let days: Vec<(String, i64, i64)> = {
         let mut st = conn.prepare(
             "SELECT day,rx,tx FROM net_daily WHERE substr(day,1,7)=?1 ORDER BY day",
@@ -479,7 +481,7 @@ pub fn build_month(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
-    let (samples, cpu_avg, cpu_peak, mem_peak, load_peak, temp_peak): (
+    let (mut samples, mut cpu_avg, mut cpu_peak, mut mem_peak, mut load_peak, mut temp_peak): (
         i64,
         f64,
         f64,
@@ -502,6 +504,47 @@ pub fn build_month(
             ))
         },
     )?;
+
+    let mut used_summary = false;
+    if samples == 0 {
+        let (sum_samples, sum_cpu, sum_cpu_pk, sum_mem_pk, sum_load_pk, sum_temp_pk): (
+            i64,
+            f64,
+            f64,
+            f64,
+            f64,
+            Option<f64>,
+        ) = conn.query_row(
+            "SELECT COALESCE(SUM(samples),0),
+                    COALESCE(SUM(cpu_avg * samples) / NULLIF(SUM(samples), 0), 0),
+                    COALESCE(MAX(cpu_peak),0),
+                    COALESCE(MAX(mem_peak),0),
+                    COALESCE(MAX(load_peak),0),
+                    MAX(temp_peak)
+             FROM daily_summary WHERE substr(day,1,7)=?1",
+            params![month],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        if sum_samples > 0 {
+            samples = sum_samples;
+            cpu_avg = sum_cpu;
+            cpu_peak = sum_cpu_pk;
+            mem_peak = sum_mem_pk;
+            load_peak = sum_load_pk;
+            temp_peak = sum_temp_pk;
+            used_summary = true;
+        }
+    }
+
     if samples == 0 && days.is_empty() {
         return Ok(None);
     }
@@ -527,13 +570,25 @@ pub fn build_month(
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let by_cpu = proc_rows(
-        conn,
-        "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
-         WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1
-         GROUP BY name ORDER BY SUM(cpu) DESC LIMIT 8",
-        month,
-    )?;
+    let by_cpu = if used_summary {
+        proc_rows(
+            conn,
+            "SELECT a.name, SUM(a.cpu_avg * d.samples), MAX(a.rss_peak_kb)
+             FROM app_daily a
+             JOIN daily_summary d ON a.day = d.day
+             WHERE substr(a.day,1,7)=?1
+             GROUP BY a.name ORDER BY SUM(a.cpu_avg * d.samples) DESC LIMIT 8",
+            month,
+        )?
+    } else {
+        proc_rows(
+            conn,
+            "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
+             WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1
+             GROUP BY name ORDER BY SUM(cpu) DESC LIMIT 8",
+            month,
+        )?
+    };
 
     let down: i64 = days.iter().map(|d| d.1).sum();
     let up: i64 = days.iter().map(|d| d.2).sum();
@@ -610,8 +665,11 @@ pub fn enqueue_due_months(conn: &Connection, cfg: &Config) -> rusqlite::Result<u
     let month = Local::now().format("%Y-%m").to_string();
     let months: Vec<String> = {
         let mut st = conn.prepare(
-            "SELECT DISTINCT strftime('%Y-%m', ts, 'unixepoch', 'localtime') AS m FROM samples
-             WHERE m < ?1 AND m NOT IN (SELECT month FROM monthly_reports) ORDER BY m",
+            "SELECT m FROM (
+               SELECT DISTINCT strftime('%Y-%m', ts, 'unixepoch', 'localtime') AS m FROM samples
+               UNION
+               SELECT DISTINCT substr(day,1,7) AS m FROM daily_summary
+             ) WHERE m < ?1 AND m NOT IN (SELECT month FROM monthly_reports) ORDER BY m",
         )?;
         let v = st
             .query_map(params![month], |r| r.get::<_, String>(0))?
@@ -634,6 +692,522 @@ pub fn enqueue_due_months(conn: &Connection, cfg: &Config) -> rusqlite::Result<u
         }
     }
     Ok(n)
+}
+
+pub fn parse_iso_week(spec: &str) -> Option<(NaiveDate, NaiveDate)> {
+    let (y_str, w_str) = spec.split_once("-W").or_else(|| spec.split_once("-w"))?;
+    let year: i32 = y_str.parse().ok()?;
+    let week: u32 = w_str.parse().ok()?;
+    let mon = NaiveDate::from_isoywd_opt(year, week, Weekday::Mon)?;
+    let sun = NaiveDate::from_isoywd_opt(year, week, Weekday::Sun)?;
+    Some((mon, sun))
+}
+
+struct WeekApp {
+    name: String,
+    cpu_avg: f64,
+    rss_peak_kb: i64,
+}
+
+struct WeekAgg {
+    days: Vec<db::DailySummaryRow>,
+    samples: i64,
+    monitored_hours: f64,
+    cpu_avg: f64,
+    cpu_peak: f64,
+    mem_avg: f64,
+    mem_peak: f64,
+    swap_peak: f64,
+    load_peak: f64,
+    temp_avg: Option<f64>,
+    temp_peak: Option<f64>,
+    rx_bytes: i64,
+    tx_bytes: i64,
+    crashes: i64,
+    spikes: i64,
+    anomalies: i64,
+    suspends: i64,
+    apps: Vec<WeekApp>,
+}
+
+fn load_week_agg(
+    conn: &Connection,
+    cfg: &Config,
+    mon: NaiveDate,
+    sun: NaiveDate,
+) -> rusqlite::Result<Option<WeekAgg>> {
+    let start_s = mon.format("%Y-%m-%d").to_string();
+    let end_s = sun.format("%Y-%m-%d").to_string();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+
+    let mut days: Vec<db::DailySummaryRow> = {
+        let mut st = conn.prepare(
+            "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                    load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends
+             FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+        )?;
+        let v = st
+            .query_map(params![start_s, end_s], |r| {
+                Ok(db::DailySummaryRow {
+                    day: r.get(0)?,
+                    samples: r.get(1)?,
+                    sample_secs: r.get(2)?,
+                    cpu_avg: r.get(3)?,
+                    cpu_peak: r.get(4)?,
+                    mem_avg: r.get(5)?,
+                    mem_peak: r.get(6)?,
+                    swap_peak: r.get(7)?,
+                    load_peak: r.get(8)?,
+                    temp_avg: r.get(9)?,
+                    temp_peak: r.get(10)?,
+                    rx_bytes: r.get(11)?,
+                    tx_bytes: r.get(12)?,
+                    crashes: r.get(13)?,
+                    spikes: r.get(14)?,
+                    anomalies: r.get(15)?,
+                    suspends: r.get(16)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
+
+    let mut app_map: HashMap<String, (f64, i64)> = HashMap::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT a.name, SUM(a.cpu_avg * d.samples), MAX(a.rss_peak_kb)
+             FROM app_daily a
+             JOIN daily_summary d ON a.day = d.day
+             WHERE a.day >= ?1 AND a.day <= ?2
+             GROUP BY a.name",
+        )?;
+        let rows = st.query_map(params![start_s, end_s], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (name, cpu_weighted, rss_peak) = row?;
+            let e = app_map.entry(name).or_insert((0.0, 0));
+            e.0 += cpu_weighted;
+            e.1 = e.1.max(rss_peak);
+        }
+    }
+
+    // If `today` is inside [start_s, end_s] and not yet rolled up into daily_summary, compute live
+    if today >= start_s && today <= end_s && !days.iter().any(|d| d.day == today) {
+        if let Some((live_day, live_apps)) = db::compute_day_summary(conn, &today, cfg.sample_secs)? {
+            for (name, cpu_avg, rss_peak, _rss_avg) in live_apps {
+                let e = app_map.entry(name).or_insert((0.0, 0));
+                e.0 += cpu_avg * live_day.samples as f64;
+                e.1 = e.1.max(rss_peak);
+            }
+            days.push(live_day);
+        }
+    }
+
+    if days.is_empty() {
+        return Ok(None);
+    }
+
+    let mut total_samples: i64 = 0;
+    let mut monitored_secs: i64 = 0;
+    let mut cpu_w = 0.0f64;
+    let mut mem_w = 0.0f64;
+    let mut cpu_peak = 0.0f64;
+    let mut mem_peak = 0.0f64;
+    let mut swap_peak = 0.0f64;
+    let mut load_peak = 0.0f64;
+    let mut temp_w = 0.0f64;
+    let mut temp_samples = 0i64;
+    let mut temp_peak: Option<f64> = None;
+    let (mut rx_bytes, mut tx_bytes) = (0i64, 0i64);
+    let (mut crashes, mut spikes, mut anomalies, mut suspends) = (0i64, 0i64, 0i64, 0i64);
+
+    for d in &days {
+        total_samples += d.samples;
+        monitored_secs += d.samples * d.sample_secs.max(1);
+        cpu_w += d.cpu_avg * d.samples as f64;
+        mem_w += d.mem_avg * d.samples as f64;
+        cpu_peak = cpu_peak.max(d.cpu_peak);
+        mem_peak = mem_peak.max(d.mem_peak);
+        swap_peak = swap_peak.max(d.swap_peak);
+        load_peak = load_peak.max(d.load_peak);
+        if let Some(ta) = d.temp_avg {
+            temp_w += ta * d.samples as f64;
+            temp_samples += d.samples;
+        }
+        if let Some(tp) = d.temp_peak {
+            temp_peak = Some(temp_peak.map_or(tp, |cur| cur.max(tp)));
+        }
+        rx_bytes += d.rx_bytes;
+        tx_bytes += d.tx_bytes;
+        crashes += d.crashes;
+        spikes += d.spikes;
+        anomalies += d.anomalies;
+        suspends += d.suspends;
+    }
+
+    let denom = total_samples.max(1) as f64;
+    let mut apps: Vec<WeekApp> = app_map
+        .into_iter()
+        .map(|(name, (cw, rss_peak_kb))| WeekApp {
+            name,
+            cpu_avg: cw / denom,
+            rss_peak_kb,
+        })
+        .collect();
+    apps.sort_by(|a, b| {
+        b.rss_peak_kb
+            .cmp(&a.rss_peak_kb)
+            .then_with(|| b.cpu_avg.partial_cmp(&a.cpu_avg).unwrap_or(Cmp::Equal))
+    });
+
+    Ok(Some(WeekAgg {
+        days,
+        samples: total_samples,
+        monitored_hours: monitored_secs as f64 / 3600.0,
+        cpu_avg: cpu_w / denom,
+        cpu_peak,
+        mem_avg: mem_w / denom,
+        mem_peak,
+        swap_peak,
+        load_peak,
+        temp_avg: (temp_samples > 0).then_some(temp_w / temp_samples as f64),
+        temp_peak,
+        rx_bytes,
+        tx_bytes,
+        crashes,
+        spikes,
+        anomalies,
+        suspends,
+        apps,
+    }))
+}
+
+fn pct_change(cur: f64, prev: f64) -> Option<f64> {
+    if prev > 0.01 {
+        Some((cur - prev) / prev * 100.0)
+    } else {
+        None
+    }
+}
+
+fn build_week_insights(cur: &WeekAgg, prev: Option<&WeekAgg>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = prev {
+        if let Some(pct) = pct_change(cur.mem_avg, p.mem_avg) {
+            if pct.abs() >= 5.0 || (cur.mem_avg - p.mem_avg).abs() >= 3.0 {
+                let dir = if pct >= 0.0 { "increased" } else { "decreased" };
+                let mut line = format!(
+                    "RAM usage {dir} {:.0}% ({:.1}% vs {:.1}% avg)",
+                    pct.abs(),
+                    cur.mem_avg,
+                    p.mem_avg
+                );
+                // Find largest app RSS peak mover in the same direction
+                let prev_rss: HashMap<&str, i64> =
+                    p.apps.iter().map(|a| (a.name.as_str(), a.rss_peak_kb)).collect();
+                if let Some((app, delta_mb)) = cur
+                    .apps
+                    .iter()
+                    .filter_map(|a| {
+                        let old = prev_rss.get(a.name.as_str()).copied().unwrap_or(0);
+                        let diff_mb = (a.rss_peak_kb - old) / 1024;
+                        ((pct >= 0.0 && diff_mb >= 256) || (pct < 0.0 && diff_mb <= -256))
+                            .then_some((a.name.as_str(), diff_mb))
+                    })
+                    .max_by_key(|(_, d)| d.abs())
+                {
+                    let _ = write!(
+                        line,
+                        " — driven primarily by {app} ({:+.1} GB peak)",
+                        delta_mb as f64 / 1024.0
+                    );
+                }
+                line.push('.');
+                out.push(line);
+            }
+        }
+
+        if let Some(pct) = pct_change(cur.cpu_avg, p.cpu_avg) {
+            if pct.abs() >= 5.0 || (cur.cpu_avg - p.cpu_avg).abs() >= 2.0 {
+                let dir = if pct >= 0.0 { "increased" } else { "decreased" };
+                out.push(format!(
+                    "CPU consumption {dir} {:.0}% ({:.1}% vs {:.1}% avg).",
+                    pct.abs(),
+                    cur.cpu_avg,
+                    p.cpu_avg
+                ));
+            }
+        }
+
+        if let (Some(ct), Some(pt)) = (cur.temp_avg, p.temp_avg) {
+            if let Some(pct) = pct_change(ct, pt) {
+                if pct.abs() >= 4.0 || (ct - pt).abs() >= 2.0 {
+                    if pct < 0.0 {
+                        out.push(format!(
+                            "Temperature improved {:.0}% ({ct:.0}°C vs {pt:.0}°C avg).",
+                            pct.abs()
+                        ));
+                    } else {
+                        out.push(format!(
+                            "Temperature increased {:.0}% ({ct:.0}°C vs {pt:.0}°C avg).",
+                            pct.abs()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(pct) = pct_change(cur.load_peak, p.load_peak) {
+            if pct.abs() >= 10.0 || (cur.load_peak - p.load_peak).abs() >= 0.5 {
+                let dir = if pct >= 0.0 { "increased" } else { "decreased" };
+                out.push(format!(
+                    "Load {dir} {:.0}% (peak {:.2} vs {:.2}).",
+                    pct.abs(),
+                    cur.load_peak,
+                    p.load_peak
+                ));
+            }
+        }
+
+        let cur_mb = mb(cur.rx_bytes + cur.tx_bytes);
+        let prev_mb = mb(p.rx_bytes + p.tx_bytes);
+        if let Some(pct) = pct_change(cur_mb, prev_mb) {
+            if pct.abs() >= 20.0 && (cur_mb - prev_mb).abs() >= 250.0 {
+                let dir = if pct >= 0.0 { "up" } else { "down" };
+                out.push(format!(
+                    "Network traffic was {dir} {:.0}% ({:.1} GB vs {:.1} GB).",
+                    pct.abs(),
+                    cur_mb / 1024.0,
+                    prev_mb / 1024.0
+                ));
+            }
+        }
+    } else {
+        out.push(format!(
+            "First week on record: CPU averaged {:.1}% (peak {:.0}%), RAM averaged {:.1}% (peak {:.0}%).",
+            cur.cpu_avg, cur.cpu_peak, cur.mem_avg, cur.mem_peak
+        ));
+    }
+
+    if cur.crashes == 0 && cur.anomalies == 0 {
+        out.push(format!(
+            "System stayed stable across {:.1}h monitored ({} day(s), {} suspend(s), {} spike(s)).",
+            cur.monitored_hours,
+            cur.days.len(),
+            cur.suspends,
+            cur.spikes
+        ));
+    } else {
+        out.push(format!(
+            "Recorded {} crash(es), {} anomaly alert(s), and {} spike(s) across {:.1}h monitored.",
+            cur.crashes, cur.anomalies, cur.spikes, cur.monitored_hours
+        ));
+    }
+    out
+}
+
+/// Build (subject, html) for one local ISO week (`YYYY-Www`). None if there is no data.
+pub fn build_week(
+    conn: &Connection,
+    cfg: &Config,
+    week: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let Some((mon, sun)) = parse_iso_week(week) else {
+        return Ok(None);
+    };
+    let _ = db::ensure_daily_summaries(conn, cfg.sample_secs);
+
+    let Some(cur) = load_week_agg(conn, cfg, mon, sun)? else {
+        return Ok(None);
+    };
+    let prev_mon = mon - chrono::Duration::days(7);
+    let prev_sun = sun - chrono::Duration::days(7);
+    let prev = load_week_agg(conn, cfg, prev_mon, prev_sun)?;
+    let insights = build_week_insights(&cur, prev.as_ref());
+
+    let host = sys::hostname();
+    let total_gb = mb(cur.rx_bytes + cur.tx_bytes) / 1024.0;
+    let subject = format!(
+        "[pulse] {host} {week} weekly: CPU avg {:.0}%, RAM avg {:.0}%, {:.1} GB traffic{}",
+        cur.cpu_avg,
+        cur.mem_avg,
+        total_gb,
+        if cur.crashes > 0 {
+            format!(", {} crash(es)", cur.crashes)
+        } else {
+            String::new()
+        }
+    );
+
+    let mut h = String::new();
+    h.push_str(&style::doc_open());
+    let meta = format!(
+        "{} to {} · {:.1}h monitored ({} samples across {} day(s))",
+        mon.format("%Y-%m-%d"),
+        sun.format("%Y-%m-%d"),
+        cur.monitored_hours,
+        cur.samples,
+        cur.days.len()
+    );
+    h.push_str(&style::header(&format!("{host} · {week} weekly"), &meta));
+
+    style::stats(
+        &mut h,
+        &[
+            ("CPU avg", format!("{:.1}%", cur.cpu_avg), format!("peak {:.0}%", cur.cpu_peak)),
+            ("RAM avg", format!("{:.1}%", cur.mem_avg), format!("peak {:.0}%", cur.mem_peak)),
+            ("Traffic", format!("{total_gb:.1} GB"), format!("{:.1}↓ / {:.1}↑", mb(cur.rx_bytes) / 1024.0, mb(cur.tx_bytes) / 1024.0)),
+            ("Stability", format!("{} / {}", cur.crashes, cur.anomalies), "crashes / anomalies".into()),
+        ],
+    );
+
+    h3(&mut h, "What changed & why");
+    let _ = write!(
+        h,
+        "<ul style=\"margin:0;padding-left:18px;font-size:13px;color:{};line-height:1.6\">",
+        style::INK
+    );
+    for line in &insights {
+        let _ = write!(h, "<li style=\"padding:2px 0\">{}</li>", esc(line));
+    }
+    h.push_str("</ul>");
+
+    if let Some(p) = &prev {
+        h3(&mut h, "This week vs last week");
+        style::table_open(&mut h);
+        style::delta_head(&mut h);
+        style::delta_row(&mut h, "CPU avg", cur.cpu_avg, p.cpu_avg, "%", 3.0);
+        style::delta_row(&mut h, "RAM avg", cur.mem_avg, p.mem_avg, "%", 3.0);
+        style::delta_row(&mut h, "RAM peak", cur.mem_peak, p.mem_peak, "%", 5.0);
+        if let (Some(ct), Some(pt)) = (cur.temp_avg, p.temp_avg) {
+            style::delta_row(&mut h, "Temp avg", ct, pt, "°C", 2.0);
+        }
+        if let (Some(ct), Some(pt)) = (cur.temp_peak, p.temp_peak) {
+            style::delta_row(&mut h, "Temp peak", ct, pt, "°C", 3.0);
+        }
+        if cur.swap_peak > 0.0 || p.swap_peak > 0.0 {
+            style::delta_row(&mut h, "Swap peak", cur.swap_peak, p.swap_peak, "%", 5.0);
+        }
+        style::delta_row(&mut h, "Load peak", cur.load_peak, p.load_peak, "", 0.5);
+        style::delta_row(
+            &mut h,
+            "Traffic",
+            mb(cur.rx_bytes + cur.tx_bytes),
+            mb(p.rx_bytes + p.tx_bytes),
+            " MB",
+            250.0,
+        );
+        style::table_close(&mut h);
+    }
+
+    h3(&mut h, "Day by day");
+    style::table_open(&mut h);
+    for d in &cur.days {
+        let temp_part = d
+            .temp_peak
+            .map(|t| format!(", {t:.0}°C"))
+            .unwrap_or_default();
+        kv(
+            &mut h,
+            &d.day,
+            &format!(
+                "CPU {:.1}% · RAM {:.1}% (peak {:.0}%){temp_part} · {:.0} MB",
+                d.cpu_avg,
+                d.mem_avg,
+                d.mem_peak,
+                mb(d.rx_bytes + d.tx_bytes)
+            ),
+        );
+    }
+    style::table_close(&mut h);
+
+    if !cur.apps.is_empty() {
+        h3(&mut h, "Top apps · peak RAM & CPU");
+        style::table_open(&mut h);
+        for a in cur.apps.iter().take(8) {
+            kv(
+                &mut h,
+                &a.name,
+                &format!("peak {} MB · {:.1}% avg CPU", a.rss_peak_kb / 1024, a.cpu_avg),
+            );
+        }
+        style::table_close(&mut h);
+    }
+
+    let start_s = mon.format("%Y-%m-%d").to_string();
+    let end_s = sun.format("%Y-%m-%d").to_string();
+    let mut anom_st = conn.prepare(
+        "SELECT ts, subject, detail FROM anomalies
+         WHERE date(ts,'unixepoch','localtime') >= ?1 AND date(ts,'unixepoch','localtime') <= ?2
+         ORDER BY ts LIMIT 12",
+    )?;
+    let anom_rows: Vec<(i64, String, String)> = anom_st
+        .query_map(params![start_s, end_s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !anom_rows.is_empty() {
+        h3(&mut h, &format!("Anomalies ({})", anom_rows.len()));
+        style::table_open(&mut h);
+        for (ts, subj, det) in &anom_rows {
+            let day_clk = DateTime::from_timestamp(*ts, 0)
+                .map(|d| d.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "?".into());
+            kv(&mut h, &format!("{day_clk} · {subj}"), det);
+        }
+        style::table_close(&mut h);
+    }
+
+    style::footer(&mut h);
+    h.push_str(style::doc_close());
+    Ok(Some((subject, h)))
+}
+
+/// Queue a weekly report for every finished ISO week that doesn't have one yet.
+pub fn enqueue_due_weeks(conn: &Connection, cfg: &Config) -> rusqlite::Result<usize> {
+    let cur_week = Local::now().format("%G-W%V").to_string();
+    let mut week_set = std::collections::BTreeSet::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT day FROM daily_summary
+             UNION
+             SELECT DISTINCT date(ts,'unixepoch','localtime') AS day FROM samples",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        for day in rows.flatten() {
+            if let Ok(d) = NaiveDate::parse_from_str(&day, "%Y-%m-%d") {
+                let w = d.format("%G-W%V").to_string();
+                if w < cur_week {
+                    week_set.insert(w);
+                }
+            }
+        }
+    }
+    let mut queued = 0;
+    for w in week_set {
+        let already: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM weekly_reports WHERE week=?1",
+                params![w],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        if already > 0 {
+            continue;
+        }
+        if let Some((subject, body)) = build_week(conn, cfg, &w)? {
+            let now = chrono::Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO outbox(day,subject,body,created_ts) VALUES (?1,?2,?3,?4)",
+                params![w, subject, body, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO weekly_reports(week,created_ts) VALUES (?1,?2)",
+                params![w, now],
+            )?;
+            queued += 1;
+        }
+    }
+    Ok(queued)
 }
 
 /// Queue a one-off data usage alert the first time today's traffic crosses the limit.
@@ -772,11 +1346,22 @@ pub fn run_reporter(cfg: Config, running: Arc<AtomicBool>) {
         let now = Instant::now();
 
         if now >= next_enqueue {
+            if let Err(e) = db::ensure_daily_summaries(&conn, cfg.sample_secs) {
+                eprintln!("[pulse] daily summary rollup failed: {e:?}");
+            }
             match enqueue_due(&conn, &cfg) {
                 Ok(n) if n > 0 => eprintln!("[pulse] queued {n} daily report(s)"),
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!("[pulse] enqueue failed: {e:?}");
+                    reopen_reporter_db(&mut conn, &cfg);
+                }
+            }
+            match enqueue_due_weeks(&conn, &cfg) {
+                Ok(n) if n > 0 => eprintln!("[pulse] queued {n} weekly report(s)"),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[pulse] weekly enqueue failed: {e:?}");
                     reopen_reporter_db(&mut conn, &cfg);
                 }
             }
@@ -792,7 +1377,7 @@ pub fn run_reporter(cfg: Config, running: Arc<AtomicBool>) {
         }
 
         if now >= next_prune {
-            if let Err(e) = db::prune(&conn, cfg.retention_days) {
+            if let Err(e) = db::prune(&conn, cfg.retention_days, cfg.summary_retention_days, cfg.sample_secs) {
                 eprintln!("[pulse] prune failed: {e}");
             }
             next_prune = now + Duration::from_secs(86_400);
@@ -962,5 +1547,129 @@ mod tests {
         assert!(notes[0].contains("opencode, Node, Firefox were active"));
         assert!(notes[0].contains("temperature increased (58°C to 79°C)"));
         assert!(notes[0].contains("memory pressure remained elevated afterward (82% avg)"));
+    }
+
+    #[test]
+    fn parse_iso_week_handles_valid_and_invalid() {
+        let (s, e) = parse_iso_week("2026-W49").unwrap();
+        assert_eq!(s.format("%Y-%m-%d").to_string(), "2026-11-30");
+        assert_eq!(e.format("%Y-%m-%d").to_string(), "2026-12-06");
+        assert!(parse_iso_week("2026-12").is_none());
+        assert!(parse_iso_week("2026-W99").is_none());
+    }
+
+    #[test]
+    fn build_week_explains_ram_cpu_temp_and_load_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+
+        // Week 2026-W48 (2026-11-23..29): CPU 20%, RAM 45%, Load 2.50, Temp 60C, Firefox 2000MB
+        // Week 2026-W49 (2026-11-30..12-06): CPU 15.6% (-22%), RAM 54% (+20%), Load 3.15 (+26%), Temp 55.2C (-8%), Firefox 3800MB
+        let w1_days = ["2026-11-23", "2026-11-24", "2026-11-25"];
+        for d in w1_days {
+            conn.execute(
+                "INSERT INTO daily_summary(day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts)
+                 VALUES (?1, 360, 10, 20.0, 50.0, 45.0, 60.0, 0.0, 2.50, 60.0, 72.0, 100000000, 20000000, 0, 0, 0, 1, 1000)",
+                params![d],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_daily(day,name,cpu_avg,rss_peak_kb,rss_avg_kb)
+                 VALUES (?1, 'Firefox', 8.0, 2048000, 1800000)",
+                params![d],
+            )
+            .unwrap();
+        }
+        let w2_days = ["2026-11-30", "2026-12-01", "2026-12-02"];
+        for d in w2_days {
+            conn.execute(
+                "INSERT INTO daily_summary(day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts)
+                 VALUES (?1, 360, 10, 15.6, 45.0, 54.0, 76.0, 2.0, 3.15, 55.2, 68.0, 120000000, 25000000, 0, 1, 0, 2, 2000)",
+                params![d],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_daily(day,name,cpu_avg,rss_peak_kb,rss_avg_kb)
+                 VALUES (?1, 'Firefox', 6.0, 3891200, 3200000)",
+                params![d],
+            )
+            .unwrap();
+        }
+
+        let cfg = Config {
+            db_path: std::path::PathBuf::from(":memory:"),
+            sample_secs: 10,
+            retention_days: 30,
+            summary_retention_days: 365,
+            cpu_spike: 90.0,
+            mem_spike: 90.0,
+            temp_spike: 85.0,
+            data_alert_gb: 5.0,
+            proc_min_life_secs: 60,
+            proc_rss_mb: 256,
+            proc_cpu_pct: 35.0,
+            proc_growth_mb: 256,
+            proc_growth_pct: 50.0,
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_pass: None,
+            mail_from: None,
+            mail_to: None,
+            smtp_user: None,
+        };
+
+        let (subject, html) = build_week(&conn, &cfg, "2026-W49").unwrap().unwrap();
+        assert!(subject.contains("2026-W49 weekly"));
+        assert!(html.contains("RAM usage increased 20%"));
+        assert!(html.contains("Firefox"));
+        assert!(html.contains("CPU consumption decreased 22%"));
+        assert!(html.contains("Temperature improved 8%"));
+        assert!(html.contains("Load increased 26%"));
+    }
+
+    #[test]
+    fn build_month_works_after_raw_samples_pruned() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO daily_summary(day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts)
+             VALUES ('2026-10-15', 1000, 10, 18.0, 75.0, 50.0, 78.0, 0.0, 3.2, 54.0, 74.0, 500000000, 100000000, 0, 1, 0, 0, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO net_daily(day,rx,tx,updated_ts) VALUES ('2026-10-15', 500000000, 100000000, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_daily(day,name,cpu_avg,rss_peak_kb,rss_avg_kb) VALUES ('2026-10-15','Firefox',7.5,2500000,2000000)",
+            [],
+        )
+        .unwrap();
+
+        let cfg = Config {
+            db_path: std::path::PathBuf::from(":memory:"),
+            sample_secs: 10,
+            retention_days: 30,
+            summary_retention_days: 365,
+            cpu_spike: 90.0,
+            mem_spike: 90.0,
+            temp_spike: 85.0,
+            data_alert_gb: 5.0,
+            proc_min_life_secs: 60,
+            proc_rss_mb: 256,
+            proc_cpu_pct: 35.0,
+            proc_growth_mb: 256,
+            proc_growth_pct: 50.0,
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_pass: None,
+            mail_from: None,
+            mail_to: None,
+            smtp_user: None,
+        };
+        let (subject, html) = build_month(&conn, &cfg, "2026-10").unwrap().unwrap();
+        assert!(subject.contains("2026-10 monthly"));
+        assert!(html.contains("Firefox"));
+        assert!(html.contains("18.0% / 75%"));
     }
 }

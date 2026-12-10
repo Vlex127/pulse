@@ -21,17 +21,19 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         None | Some("run") => cmd_run(cfg),
         Some("report") => cmd_report(cfg, args.get(1).cloned()),
+        Some("weekly-report") => cmd_weekly_report(cfg, args.get(1).cloned()),
         Some("monthly-report") => cmd_monthly_report(cfg, args.get(1).cloned()),
         Some("test-mail") => cmd_test_mail(cfg),
         Some("status") => cmd_status(cfg),
         _ => {
             eprintln!(
                 "pulse - tiny PC monitor\n\n\
-                 usage:\n  pulse run                 collect + queue + email (this is what systemd runs)\n  \
-                  pulse report [YYYY-MM-DD] print a day's HTML report to stdout (default: today)\n  \
-                  pulse monthly-report [YYYY-MM] print a month's HTML report (default: this month)\n  \
-                  pulse test-mail           send a test email using your SMTP settings\n  \
-                 pulse status              show DB stats and pending emails"
+                 usage:\n  pulse run                       collect + queue + email (this is what systemd runs)\n  \
+                  pulse report [YYYY-MM-DD]       print a day's HTML report to stdout (default: today)\n  \
+                  pulse weekly-report [YYYY-Www]  print a week's intelligence HTML report (default: this week)\n  \
+                  pulse monthly-report [YYYY-MM]  print a month's HTML report (default: this month)\n  \
+                  pulse test-mail                 send a test email using your SMTP settings\n  \
+                 pulse status                    show DB stats and pending emails"
             );
         }
     }
@@ -88,6 +90,19 @@ fn cmd_report(cfg: Config, day: Option<String>) {
         }
         Ok(None) => eprintln!("no samples for {day}"),
         Err(e) => eprintln!("report failed: {e}"),
+    }
+}
+
+fn cmd_weekly_report(cfg: Config, week: Option<String>) {
+    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let week = week.unwrap_or_else(|| chrono::Local::now().format("%G-W%V").to_string());
+    match report::build_week(&conn, &cfg, &week) {
+        Ok(Some((subject, html))) => {
+            eprintln!("Subject: {subject}");
+            println!("{html}");
+        }
+        Ok(None) => eprintln!("no samples for {week} (expected YYYY-Www)"),
+        Err(e) => eprintln!("weekly report failed: {e}"),
     }
 }
 

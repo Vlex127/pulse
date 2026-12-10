@@ -703,6 +703,7 @@ mod tests {
             db_path: std::path::PathBuf::from(":memory:"),
             sample_secs: 10,
             retention_days: 30,
+            summary_retention_days: 365,
             cpu_spike: 90.0,
             mem_spike: 90.0,
             temp_spike: 85.0,

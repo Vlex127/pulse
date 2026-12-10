@@ -1,9 +1,12 @@
+use crate::group;
+use chrono::Local;
 use rusqlite::{params, Connection, ErrorCode, Result};
+use std::collections::HashMap;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS samples (
@@ -179,6 +182,48 @@ fn migrate(conn: &Connection) -> Result<()> {
         )?;
         txn.commit()?;
     }
+    if ver < 3 {
+        let txn = conn.unchecked_transaction()?;
+        txn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS daily_summary (
+              day TEXT PRIMARY KEY,
+              samples INTEGER NOT NULL,
+              sample_secs INTEGER NOT NULL,
+              cpu_avg REAL NOT NULL,
+              cpu_peak REAL NOT NULL,
+              mem_avg REAL NOT NULL,
+              mem_peak REAL NOT NULL,
+              swap_peak REAL NOT NULL,
+              load_peak REAL NOT NULL,
+              temp_avg REAL,
+              temp_peak REAL,
+              rx_bytes INTEGER NOT NULL,
+              tx_bytes INTEGER NOT NULL,
+              crashes INTEGER NOT NULL,
+              spikes INTEGER NOT NULL,
+              anomalies INTEGER NOT NULL,
+              suspends INTEGER NOT NULL DEFAULT 0,
+              updated_ts INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_daily (
+              day TEXT NOT NULL,
+              name TEXT NOT NULL,
+              cpu_avg REAL NOT NULL,
+              rss_peak_kb INTEGER NOT NULL,
+              rss_avg_kb INTEGER NOT NULL,
+              PRIMARY KEY (day, name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_daily_day ON app_daily(day);
+            CREATE TABLE IF NOT EXISTS weekly_reports (
+              week TEXT PRIMARY KEY,
+              created_ts INTEGER NOT NULL
+            );
+            PRAGMA user_version = 3;
+            ",
+        )?;
+        txn.commit()?;
+    }
     Ok(())
 }
 
@@ -342,7 +387,278 @@ pub fn insert_anomaly(
     Ok(())
 }
 
-pub fn prune(conn: &Connection, days: i64) -> Result<()> {
+#[derive(Clone, Debug)]
+pub struct DailySummaryRow {
+    pub day: String,
+    pub samples: i64,
+    pub sample_secs: i64,
+    pub cpu_avg: f64,
+    pub cpu_peak: f64,
+    pub mem_avg: f64,
+    pub mem_peak: f64,
+    pub swap_peak: f64,
+    pub load_peak: f64,
+    pub temp_avg: Option<f64>,
+    pub temp_peak: Option<f64>,
+    pub rx_bytes: i64,
+    pub tx_bytes: i64,
+    pub crashes: i64,
+    pub spikes: i64,
+    pub anomalies: i64,
+    pub suspends: i64,
+}
+
+pub type AppDayRow = (String, f64, i64, i64);
+
+/// Compute a single local calendar day's summary from raw tables without mutating `daily_summary`.
+pub fn compute_day_summary(
+    conn: &Connection,
+    day: &str,
+    sample_secs: u64,
+) -> Result<Option<(DailySummaryRow, Vec<AppDayRow>)>> {
+    let stats: (i64, f64, f64, f64, f64, f64, f64, Option<f64>, Option<f64>) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(AVG(cpu),0), COALESCE(MAX(cpu),0),
+                COALESCE(AVG(mem_pct),0), COALESCE(MAX(mem_pct),0), COALESCE(MAX(swap_pct),0),
+                COALESCE(MAX(load1),0), AVG(temp), MAX(temp)
+         FROM samples WHERE date(ts,'unixepoch','localtime')=?1",
+        params![day],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        },
+    )?;
+    if stats.0 == 0 {
+        return Ok(None);
+    }
+
+    let (mut rx_bytes, mut tx_bytes) = daily_usage(conn, day);
+    if rx_bytes == 0 && tx_bytes == 0 {
+        let (rx, tx): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(MAX(0, rx - prx)),0), COALESCE(SUM(MAX(0, tx - ptx)),0) FROM (
+                   SELECT net_rx AS rx, net_tx AS tx,
+                          LAG(net_rx) OVER (ORDER BY ts) AS prx,
+                          LAG(net_tx) OVER (ORDER BY ts) AS ptx
+                   FROM samples WHERE date(ts,'unixepoch','localtime')=?1
+                 ) WHERE prx IS NOT NULL",
+                params![day],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        rx_bytes = rx;
+        tx_bytes = tx;
+    }
+
+    let crashes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE date(ts,'unixepoch','localtime')=?1
+             AND kind IN ('system_crash','daemon_crash')",
+            params![day],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let spikes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM spikes WHERE date(ts,'unixepoch','localtime')=?1",
+            params![day],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let anomalies: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM anomalies WHERE date(ts,'unixepoch','localtime')=?1",
+            params![day],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let suspends: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM monitoring_gaps WHERE date(end_ts,'unixepoch','localtime')=?1
+             AND kind='suspend'",
+            params![day],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let apps = compute_day_apps(conn, day, stats.0)?;
+    Ok(Some((
+        DailySummaryRow {
+            day: day.to_string(),
+            samples: stats.0,
+            sample_secs: sample_secs as i64,
+            cpu_avg: stats.1,
+            cpu_peak: stats.2,
+            mem_avg: stats.3,
+            mem_peak: stats.4,
+            swap_peak: stats.5,
+            load_peak: stats.6,
+            temp_avg: stats.7,
+            temp_peak: stats.8,
+            rx_bytes,
+            tx_bytes,
+            crashes,
+            spikes,
+            anomalies,
+            suspends,
+        },
+        apps,
+    )))
+}
+
+fn compute_day_apps(
+    conn: &Connection,
+    day: &str,
+    day_samples: i64,
+) -> Result<Vec<(String, f64, i64, i64)>> {
+    let mut map: HashMap<String, (f64, i64, i64)> = HashMap::new();
+    let denom = day_samples.max(1) as f64;
+
+    // Prefer app_hourly (complete app coverage) when available for that day
+    {
+        let mut st = conn.prepare(
+            "SELECT name, SUM(cpu_sum), MAX(rss_max_kb), SUM(rss_sum_kb) * 1.0 / MAX(SUM(samples), 1)
+             FROM app_hourly
+             WHERE date(hour_ts,'unixepoch','localtime')=?1
+             GROUP BY name",
+        )?;
+        let rows = st.query_map(params![day], |r| {
+            Ok((
+                group::canonical(&r.get::<_, String>(0)?),
+                r.get::<_, f64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)? as i64,
+            ))
+        })?;
+        for row in rows {
+            let (name, cpu_sum, rss_peak, rss_avg) = row?;
+            let e = map.entry(name).or_insert((0.0, 0, 0));
+            e.0 += cpu_sum / denom;
+            e.1 = e.1.max(rss_peak);
+            e.2 += rss_avg;
+        }
+    }
+
+    // Fallback to top_procs for legacy days prior to app_hourly
+    if map.is_empty() {
+        let mut st = conn.prepare(
+            "SELECT name, SUM(cpu), MAX(rss_kb), AVG(rss_kb)
+             FROM top_procs
+             WHERE date(ts,'unixepoch','localtime')=?1
+             GROUP BY name",
+        )?;
+        let rows = st.query_map(params![day], |r| {
+            Ok((
+                group::canonical(&r.get::<_, String>(0)?),
+                r.get::<_, f64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)? as i64,
+            ))
+        })?;
+        for row in rows {
+            let (name, cpu_sum, rss_peak, rss_avg) = row?;
+            let e = map.entry(name).or_insert((0.0, 0, 0));
+            e.0 += cpu_sum / denom;
+            e.1 = e.1.max(rss_peak);
+            e.2 += rss_avg;
+        }
+    }
+
+    let mut out: Vec<(String, f64, i64, i64)> = map
+        .into_iter()
+        .map(|(n, (c, p, a))| (n, c, p, a))
+        .collect();
+    out.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    out.truncate(24);
+    Ok(out)
+}
+
+/// Materialize finished calendar days from `samples` into `daily_summary` & `app_daily`.
+pub fn ensure_daily_summaries(conn: &Connection, sample_secs: u64) -> Result<usize> {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let days: Vec<String> = {
+        let mut st = conn.prepare(
+            "SELECT DISTINCT date(ts,'unixepoch','localtime') AS d FROM samples
+             WHERE d < ?1
+               AND (d NOT IN (SELECT day FROM daily_summary) OR d >= date(?1, '-2 days'))
+             ORDER BY d",
+        )?;
+        let v = st
+            .query_map(params![today], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>>>()?;
+        v
+    };
+
+    let now = chrono::Utc::now().timestamp();
+    let mut written = 0;
+    for day in days {
+        let Some((sum, apps)) = compute_day_summary(conn, &day, sample_secs)? else {
+            continue;
+        };
+        let txn = conn.unchecked_transaction()?;
+        txn.execute(
+            "INSERT INTO daily_summary(
+               day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,
+               temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+             ON CONFLICT(day) DO UPDATE SET
+               samples=excluded.samples, sample_secs=excluded.sample_secs,
+               cpu_avg=excluded.cpu_avg, cpu_peak=excluded.cpu_peak,
+               mem_avg=excluded.mem_avg, mem_peak=excluded.mem_peak,
+               swap_peak=excluded.swap_peak, load_peak=excluded.load_peak,
+               temp_avg=excluded.temp_avg, temp_peak=excluded.temp_peak,
+               rx_bytes=excluded.rx_bytes, tx_bytes=excluded.tx_bytes,
+               crashes=excluded.crashes, spikes=excluded.spikes,
+               anomalies=excluded.anomalies, suspends=excluded.suspends,
+               updated_ts=excluded.updated_ts",
+            params![
+                sum.day,
+                sum.samples,
+                sum.sample_secs,
+                sum.cpu_avg,
+                sum.cpu_peak,
+                sum.mem_avg,
+                sum.mem_peak,
+                sum.swap_peak,
+                sum.load_peak,
+                sum.temp_avg,
+                sum.temp_peak,
+                sum.rx_bytes,
+                sum.tx_bytes,
+                sum.crashes,
+                sum.spikes,
+                sum.anomalies,
+                sum.suspends,
+                now
+            ],
+        )?;
+        txn.execute("DELETE FROM app_daily WHERE day=?1", params![sum.day])?;
+        for (name, cpu_avg, rss_peak, rss_avg) in apps {
+            txn.execute(
+                "INSERT INTO app_daily(day,name,cpu_avg,rss_peak_kb,rss_avg_kb)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![sum.day, name, cpu_avg, rss_peak, rss_avg],
+            )?;
+        }
+        txn.commit()?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+pub fn prune(conn: &Connection, days: i64, summary_days: i64, sample_secs: u64) -> Result<()> {
+    let _ = ensure_daily_summaries(conn, sample_secs);
     let now = chrono::Utc::now().timestamp();
     let cut = now - days * 86_400;
     let long_cut = now - days * 3 * 86_400;
@@ -353,6 +669,14 @@ pub fn prune(conn: &Connection, days: i64) -> Result<()> {
     conn.execute("DELETE FROM proc_events WHERE ts < ?1", params![long_cut])?;
     conn.execute("DELETE FROM app_hourly WHERE hour_ts < ?1", params![long_cut])?;
     conn.execute("DELETE FROM anomalies WHERE ts < ?1", params![long_cut])?;
+    if summary_days > 0 {
+        let cut_day = (Local::now() - chrono::Duration::days(summary_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        conn.execute("DELETE FROM daily_summary WHERE day < ?1", params![cut_day])?;
+        conn.execute("DELETE FROM app_daily WHERE day < ?1", params![cut_day])?;
+        conn.execute("DELETE FROM net_daily WHERE day < ?1", params![cut_day])?;
+    }
     conn.execute(
         "DELETE FROM outbox WHERE sent_ts IS NOT NULL AND sent_ts < ?1",
         params![cut],
@@ -384,6 +708,9 @@ mod tests {
             "proc_events",
             "app_hourly",
             "anomalies",
+            "daily_summary",
+            "app_daily",
+            "weekly_reports",
         ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
@@ -465,5 +792,57 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM app_hourly", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 0);
+    }
+
+    #[test]
+    fn prune_materializes_and_retains_daily_summaries() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+
+        let old_ts = chrono::Utc::now().timestamp() - 45 * 86_400;
+        let old_day = chrono::DateTime::from_timestamp(old_ts, 0)
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
+        let old_hr = old_ts - old_ts.rem_euclid(3600);
+
+        conn.execute(
+            "INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+             VALUES (?1, 25.0, 60.0, 2.0, 1.5, 58.0, 1000, 500)",
+            params![old_ts],
+        )
+        .unwrap();
+        upsert_app_hourly(&conn, old_hr, "Firefox", 2, 4_000_000, 2_100_000, 30.0, 20.0).unwrap();
+        add_usage(&conn, &old_day, 5_000_000, 1_000_000, old_ts).unwrap();
+
+        prune(&conn, 30, 365, 10).unwrap();
+
+        // Raw sample from 45 days ago is pruned
+        let raw_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw_cnt, 0);
+
+        // Daily summary & app_daily survive raw pruning
+        let (samples, cpu_avg, rx): (i64, f64, i64) = conn
+            .query_row(
+                "SELECT samples, cpu_avg, rx_bytes FROM daily_summary WHERE day=?1",
+                params![old_day],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(samples, 1);
+        assert_eq!(cpu_avg, 25.0);
+        assert_eq!(rx, 5_000_000);
+
+        let peak_kb: i64 = conn
+            .query_row(
+                "SELECT rss_peak_kb FROM app_daily WHERE day=?1 AND name='Firefox'",
+                params![old_day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(peak_kb, 2_100_000);
     }
 }
