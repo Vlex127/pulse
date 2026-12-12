@@ -16,7 +16,18 @@ struct SeriesPoint {
     load_avg: f64,
     temp_avg: Option<f64>,
     temp_max: Option<f64>,
+    swap_in_kb: i64,
+    swap_out_kb: i64,
+    psi_some_avg: Option<f64>,
+    psi_some_max: Option<f64>,
+    psi_full_avg: Option<f64>,
+    psi_full_max: Option<f64>,
+    throttle_events: i64,
 }
+
+type AppPoint = (i64, i64, f64);
+type AppSeriesEntry = (String, Vec<AppPoint>);
+type AppSeries = Vec<AppSeriesEntry>;
 
 struct SpikePoint {
     ts: i64,
@@ -78,23 +89,28 @@ struct SnapPoint {
     procs: Vec<(String, f64, i64)>,
 }
 
+fn local_day_ts(day: &str, end_of_day: bool) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    let t = if end_of_day {
+        NaiveTime::from_hms_opt(23, 59, 59)?
+    } else {
+        NaiveTime::MIN
+    };
+    let dt = d.and_time(t);
+    let local = Local.from_local_datetime(&dt);
+    let resolved = if end_of_day {
+        local.single().or_else(|| local.latest())
+    } else {
+        local.single().or_else(|| local.earliest())
+    };
+    resolved.map(|v| v.timestamp())
+}
+
 /// Resolve a range string (`24h`, `7d`, `30d`, `90d`, `all`, or `YYYY-MM-DD`) into `(start_ts, end_ts, label)`.
 pub fn resolve_range(conn: &Connection, spec: &str) -> Result<(i64, i64, String), String> {
-    if let Ok(day) = NaiveDate::parse_from_str(spec, "%Y-%m-%d") {
-        let start_dt = day.and_time(NaiveTime::MIN);
-        let end_dt = day.and_hms_opt(23, 59, 59).ok_or("invalid time")?;
-        let start_ts = Local
-            .from_local_datetime(&start_dt)
-            .single()
-            .or_else(|| Local.from_local_datetime(&start_dt).earliest())
-            .ok_or("cannot resolve local start time")?
-            .timestamp();
-        let end_ts = Local
-            .from_local_datetime(&end_dt)
-            .single()
-            .or_else(|| Local.from_local_datetime(&end_dt).latest())
-            .ok_or("cannot resolve local end time")?
-            .timestamp();
+    if NaiveDate::parse_from_str(spec, "%Y-%m-%d").is_ok() {
+        let start_ts = local_day_ts(spec, false).ok_or("cannot resolve local start time")?;
+        let end_ts = local_day_ts(spec, true).ok_or("cannot resolve local end time")?;
         return Ok((start_ts, end_ts, spec.to_string()));
     }
 
@@ -102,7 +118,16 @@ pub fn resolve_range(conn: &Connection, spec: &str) -> Result<(i64, i64, String)
         .query_row("SELECT MAX(ts) FROM samples", [], |r| r.get(0))
         .ok()
         .flatten();
-    let anchor = latest_sample.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let latest_summary: Option<i64> = conn
+        .query_row("SELECT MAX(day) FROM daily_summary", [], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .ok()
+        .flatten()
+        .and_then(|d| local_day_ts(&d, true));
+    let anchor = latest_sample
+        .or(latest_summary)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     match spec {
         "24h" => Ok((anchor - 86_400, anchor, "last 24h".into())),
@@ -110,10 +135,21 @@ pub fn resolve_range(conn: &Connection, spec: &str) -> Result<(i64, i64, String)
         "30d" => Ok((anchor - 30 * 86_400, anchor, "last 30d".into())),
         "90d" => Ok((anchor - 90 * 86_400, anchor, "last 90d".into())),
         "all" => {
-            let earliest: Option<i64> = conn
+            let earliest_sample: Option<i64> = conn
                 .query_row("SELECT MIN(ts) FROM samples", [], |r| r.get(0))
                 .ok()
                 .flatten();
+            let earliest_summary: Option<i64> = conn
+                .query_row("SELECT MIN(day) FROM daily_summary", [], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .ok()
+                .flatten()
+                .and_then(|d| local_day_ts(&d, false));
+            let earliest = match (earliest_sample, earliest_summary) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let start = earliest.unwrap_or(anchor - 86_400);
             Ok((start, anchor, "all history".into()))
         }
@@ -121,6 +157,34 @@ pub fn resolve_range(conn: &Connection, spec: &str) -> Result<(i64, i64, String)
             "unknown range '{spec}' (use 24h, 7d, 30d, 90d, all, or YYYY-MM-DD)"
         )),
     }
+}
+
+/// Build an empty payload JSON preserving metadata fields for live range switching.
+pub fn empty_payload_json(conn: &Connection, cfg: &Config, range_spec: &str) -> Result<String, String> {
+    let (start_ts, end_ts, label) = resolve_range(conn, range_spec)?;
+    let host = sys::hostname();
+    let mem_info = sys::read_mem();
+    Ok(serialize_payload(
+        &host,
+        range_spec,
+        &label,
+        start_ts,
+        end_ts,
+        cfg.sample_secs.max(10) as i64,
+        cfg.sample_secs.max(1) as i64,
+        mem_info.mem_total_kb,
+        mem_info.swap_total_kb,
+        None,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+    ))
 }
 
 /// Build raw JSON payload for a requested range (used by both static export and `pulse serve`).
@@ -152,20 +216,26 @@ pub fn build_payload_json(
     let proc_events = load_proc_events(conn, start_ts, end_ts).map_err(|e| e.to_string())?;
     let snapshots =
         load_proc_snapshots(conn, start_ts, end_ts, bucket_secs).map_err(|e| e.to_string())?;
+    let app_series =
+        load_app_series(conn, start_ts, end_ts, bucket_secs).map_err(|e| e.to_string())?;
 
     let host = sys::hostname();
-    let all_points: Vec<SeriesPoint> = if !series.is_empty() {
-        series
-    } else {
-        day_summaries
-    };
+    let mem_info = sys::read_mem();
+    let raw_start_ts = series.first().map(|p| p.ts);
+    let mut all_points = day_summaries;
+    all_points.extend(series);
 
     let data_json = serialize_payload(
         &host,
+        range_spec,
         &label,
         start_ts,
         end_ts,
         bucket_secs,
+        cfg.sample_secs.max(1) as i64,
+        mem_info.mem_total_kb,
+        mem_info.swap_total_kb,
+        raw_start_ts,
         &all_points,
         &spikes,
         &anomalies,
@@ -174,8 +244,69 @@ pub fn build_payload_json(
         &boots,
         &proc_events,
         &snapshots,
+        &app_series,
     );
     Ok(Some((host, label, data_json)))
+}
+
+/// Build full-resolution memory history JSON for a single canonical app (`pulse serve` `/api/proc`).
+pub fn build_proc_history_json(
+    conn: &Connection,
+    cfg: &Config,
+    name: &str,
+    range_spec: &str,
+) -> Result<String, String> {
+    let (start_ts, end_ts, _label) = resolve_range(conn, range_spec)?;
+    let canon = group::canonical(name);
+    let span = (end_ts - start_ts).max(1);
+    let bkt = (span / 300).max(cfg.sample_secs.max(30) as i64);
+
+    let mut pts: Vec<(i64, i64, f64)> = {
+        let mut st = conn
+            .prepare(
+                "SELECT (ts / ?4) * ?4 AS b, MAX(rss_kb) / 1024, AVG(cpu)
+                 FROM top_procs
+                 WHERE ts >= ?1 AND ts <= ?2 AND (name = ?3 OR LOWER(name) = LOWER(?3))
+                 GROUP BY b ORDER BY b",
+            )
+            .map_err(|e| e.to_string())?;
+        let v = st
+            .query_map(params![start_ts, end_ts, canon, bkt], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        v
+    };
+
+    if pts.is_empty() {
+        let mut st = conn
+            .prepare(
+                "SELECT hour_ts, rss_max_kb / 1024, cpu_sum * 1.0 / MAX(samples, 1)
+                 FROM app_hourly
+                 WHERE hour_ts >= ?1 AND hour_ts <= ?2 AND (name = ?3 OR LOWER(name) = LOWER(?3))
+                 ORDER BY hour_ts",
+            )
+            .map_err(|e| e.to_string())?;
+        pts = st
+            .query_map(params![start_ts, end_ts, canon], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut j = format!("{{\"name\":{},\"points\":[", json_escape(&canon));
+    for (i, (ts, mb, cpu)) in pts.iter().enumerate() {
+        if i > 0 {
+            j.push(',');
+        }
+        let _ = write!(j, "[{ts},{mb},{}]", json_num(*cpu));
+    }
+    j.push_str("]}");
+    Ok(j)
 }
 
 /// Build an exact inspection JSON snapshot around `ts` for `pulse serve` (`/api/inspect`).
@@ -227,10 +358,19 @@ fn load_series(
     bucket_secs: i64,
 ) -> rusqlite::Result<Vec<SeriesPoint>> {
     if bucket_secs <= 15 {
-        let mut st = conn.prepare(
-            "SELECT ts, cpu, cpu, mem_pct, mem_pct, swap_pct, swap_pct, load1, temp, temp
-             FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts",
-        )?;
+        let sql_v5 = "SELECT ts, cpu, cpu, mem_pct, mem_pct, swap_pct, swap_pct, load1, temp, temp,
+                             swap_in_kb, swap_out_kb, mem_psi_some, mem_psi_some, mem_psi_full, mem_psi_full, throttle_events
+                      FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts";
+        let sql_v4 = "SELECT ts, cpu, cpu, mem_pct, mem_pct, swap_pct, swap_pct, load1, temp, temp,
+                             swap_in_kb, swap_out_kb, NULL, NULL, NULL, NULL, 0
+                      FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts";
+        let sql_v3 = "SELECT ts, cpu, cpu, mem_pct, mem_pct, swap_pct, swap_pct, load1, temp, temp,
+                             0, 0, NULL, NULL, NULL, NULL, 0
+                      FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts";
+        let mut st = conn
+            .prepare(sql_v5)
+            .or_else(|_| conn.prepare(sql_v4))
+            .or_else(|_| conn.prepare(sql_v3))?;
         let rows = st
             .query_map(params![start_ts, end_ts], |r| {
                 Ok(SeriesPoint {
@@ -244,23 +384,57 @@ fn load_series(
                     load_avg: r.get(7)?,
                     temp_avg: r.get(8)?,
                     temp_max: r.get(9)?,
+                    swap_in_kb: r.get(10)?,
+                    swap_out_kb: r.get(11)?,
+                    psi_some_avg: r.get(12)?,
+                    psi_some_max: r.get(13)?,
+                    psi_full_avg: r.get(14)?,
+                    psi_full_max: r.get(15)?,
+                    throttle_events: r.get(16)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         return Ok(rows);
     }
 
-    let mut st = conn.prepare(
-        "SELECT (ts / ?3) * ?3 AS bkt,
-                AVG(cpu), MAX(cpu),
-                AVG(mem_pct), MAX(mem_pct),
-                AVG(swap_pct), MAX(swap_pct),
-                AVG(load1), AVG(temp), MAX(temp)
-         FROM samples
-         WHERE ts >= ?1 AND ts <= ?2
-         GROUP BY bkt
-         ORDER BY bkt",
-    )?;
+    let sql_v5 = "SELECT (ts / ?3) * ?3 AS bkt,
+                         AVG(cpu), MAX(cpu),
+                         AVG(mem_pct), MAX(mem_pct),
+                         AVG(swap_pct), MAX(swap_pct),
+                         AVG(load1), AVG(temp), MAX(temp),
+                         COALESCE(SUM(swap_in_kb),0), COALESCE(SUM(swap_out_kb),0),
+                         AVG(mem_psi_some), MAX(mem_psi_some),
+                         AVG(mem_psi_full), MAX(mem_psi_full),
+                         COALESCE(SUM(throttle_events),0)
+                  FROM samples
+                  WHERE ts >= ?1 AND ts <= ?2
+                  GROUP BY bkt
+                  ORDER BY bkt";
+    let sql_v4 = "SELECT (ts / ?3) * ?3 AS bkt,
+                         AVG(cpu), MAX(cpu),
+                         AVG(mem_pct), MAX(mem_pct),
+                         AVG(swap_pct), MAX(swap_pct),
+                         AVG(load1), AVG(temp), MAX(temp),
+                         COALESCE(SUM(swap_in_kb),0), COALESCE(SUM(swap_out_kb),0),
+                         NULL, NULL, NULL, NULL, 0
+                  FROM samples
+                  WHERE ts >= ?1 AND ts <= ?2
+                  GROUP BY bkt
+                  ORDER BY bkt";
+    let sql_v3 = "SELECT (ts / ?3) * ?3 AS bkt,
+                         AVG(cpu), MAX(cpu),
+                         AVG(mem_pct), MAX(mem_pct),
+                         AVG(swap_pct), MAX(swap_pct),
+                         AVG(load1), AVG(temp), MAX(temp),
+                         0, 0, NULL, NULL, NULL, NULL, 0
+                  FROM samples
+                  WHERE ts >= ?1 AND ts <= ?2
+                  GROUP BY bkt
+                  ORDER BY bkt";
+    let mut st = conn
+        .prepare(sql_v5)
+        .or_else(|_| conn.prepare(sql_v4))
+        .or_else(|_| conn.prepare(sql_v3))?;
     let rows = st
         .query_map(params![start_ts, end_ts, bucket_secs], |r| {
             Ok(SeriesPoint {
@@ -274,6 +448,13 @@ fn load_series(
                 load_avg: r.get(7)?,
                 temp_avg: r.get(8)?,
                 temp_max: r.get(9)?,
+                swap_in_kb: r.get(10)?,
+                swap_out_kb: r.get(11)?,
+                psi_some_avg: r.get(12)?,
+                psi_some_max: r.get(13)?,
+                psi_full_avg: r.get(14)?,
+                psi_full_max: r.get(15)?,
+                throttle_events: r.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -286,20 +467,51 @@ fn load_summary_fallback(
     end_ts: i64,
     existing: &[SeriesPoint],
 ) -> rusqlite::Result<Vec<SeriesPoint>> {
-    if !existing.is_empty() {
-        return Ok(Vec::new());
-    }
     let start_day = DateTime::from_timestamp(start_ts, 0)
         .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
         .unwrap_or_default();
-    let end_day = DateTime::from_timestamp(end_ts, 0)
-        .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
-        .unwrap_or_default();
-    let mut st = conn.prepare(
-        "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak
-         FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day",
-    )?;
-    let rows = st.query_map(params![start_day, end_day], |r| {
+    let (sql_v5, sql_v4, sql_v3, bound_day) = if let Some(first_raw) = existing.first() {
+        // Fill pruned days strictly before the earliest raw sample in the window.
+        let first_raw_day = DateTime::from_timestamp(first_raw.ts, 0)
+            .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        if first_raw_day <= start_day {
+            return Ok(Vec::new());
+        }
+        (
+            "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak,
+                    swap_in_kb, swap_out_kb, mem_psi_peak, throttle_events
+             FROM daily_summary WHERE day >= ?1 AND day < ?2 ORDER BY day",
+            "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak,
+                    swap_in_kb, swap_out_kb, NULL, 0
+             FROM daily_summary WHERE day >= ?1 AND day < ?2 ORDER BY day",
+            "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak,
+                    0, 0, NULL, 0
+             FROM daily_summary WHERE day >= ?1 AND day < ?2 ORDER BY day",
+            first_raw_day,
+        )
+    } else {
+        let end_day = DateTime::from_timestamp(end_ts, 0)
+            .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        (
+            "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak,
+                    swap_in_kb, swap_out_kb, mem_psi_peak, throttle_events
+             FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+            "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak,
+                    swap_in_kb, swap_out_kb, NULL, 0
+             FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+            "SELECT day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak,
+                    0, 0, NULL, 0
+             FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+            end_day,
+        )
+    };
+    let mut st = conn
+        .prepare(sql_v5)
+        .or_else(|_| conn.prepare(sql_v4))
+        .or_else(|_| conn.prepare(sql_v3))?;
+    let rows = st.query_map(params![start_day, bound_day], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, f64>(1)?,
@@ -310,12 +522,29 @@ fn load_summary_fallback(
             r.get::<_, f64>(6)?,
             r.get::<_, Option<f64>>(7)?,
             r.get::<_, Option<f64>>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, Option<f64>>(11)?,
+            r.get::<_, i64>(12)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (day, cpu_avg, cpu_peak, mem_avg, mem_peak, swap_peak, load_peak, temp_avg, temp_peak) =
-            row?;
+        let (
+            day,
+            cpu_avg,
+            cpu_peak,
+            mem_avg,
+            mem_peak,
+            swap_peak,
+            load_peak,
+            temp_avg,
+            temp_peak,
+            swap_in_kb,
+            swap_out_kb,
+            mem_psi_some,
+            throttle_events,
+        ) = row?;
         let ts = NaiveDate::parse_from_str(&day, "%Y-%m-%d")
             .ok()
             .and_then(|d| d.and_hms_opt(12, 0, 0))
@@ -333,6 +562,13 @@ fn load_summary_fallback(
             load_avg: load_peak,
             temp_avg,
             temp_max: temp_peak,
+            swap_in_kb,
+            swap_out_kb,
+            psi_some_avg: mem_psi_some,
+            psi_some_max: mem_psi_some,
+            psi_full_avg: None,
+            psi_full_max: None,
+            throttle_events,
         });
     }
     Ok(out)
@@ -548,6 +784,75 @@ fn load_proc_snapshots(
     Ok(out)
 }
 
+fn load_app_series(
+    conn: &Connection,
+    start_ts: i64,
+    end_ts: i64,
+    bucket_secs: i64,
+) -> rusqlite::Result<AppSeries> {
+    let app_bkt = ((end_ts - start_ts).max(1) / 240).max(bucket_secs).max(60);
+    let mut by_app: HashMap<String, HashMap<i64, (i64, f64)>> = HashMap::new();
+
+    {
+        let mut st = conn.prepare(
+            "SELECT (ts / ?3) * ?3 AS bkt, name, MAX(rss_kb) / 1024, AVG(cpu)
+             FROM top_procs
+             WHERE ts >= ?1 AND ts <= ?2
+             GROUP BY bkt, name",
+        )?;
+        let rows = st.query_map(params![start_ts, end_ts, app_bkt], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                group::canonical(&r.get::<_, String>(1)?),
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (bkt, name, mb, cpu) = row?;
+            let entry = by_app.entry(name).or_default().entry(bkt).or_insert((0, 0.0));
+            entry.0 = entry.0.max(mb);
+            entry.1 += cpu;
+        }
+    }
+
+    if by_app.is_empty() {
+        let mut st = conn.prepare(
+            "SELECT hour_ts, name, rss_max_kb / 1024, cpu_sum * 1.0 / MAX(samples, 1)
+             FROM app_hourly
+             WHERE hour_ts >= ?1 AND hour_ts <= ?2",
+        )?;
+        let rows = st.query_map(params![start_ts, end_ts], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                group::canonical(&r.get::<_, String>(1)?),
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (ts, name, mb, cpu) = row?;
+            let entry = by_app.entry(name).or_default().entry(ts).or_insert((0, 0.0));
+            entry.0 = entry.0.max(mb);
+            entry.1 += cpu;
+        }
+    }
+
+    let mut ranked: Vec<(String, i64, Vec<AppPoint>)> = by_app
+        .into_iter()
+        .map(|(name, map)| {
+            let mut pts: Vec<AppPoint> =
+                map.into_iter().map(|(ts, (mb, cpu))| (ts, mb, cpu)).collect();
+            pts.sort_by_key(|p| p.0);
+            let peak = pts.iter().map(|p| p.1).max().unwrap_or(0);
+            (name, peak, pts)
+        })
+        .collect();
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.1));
+    ranked.truncate(12);
+    Ok(ranked.into_iter().map(|(n, _, pts)| (n, pts)).collect())
+}
+
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -604,10 +909,15 @@ fn push_procs_json(out: &mut String, procs: &[(String, f64, i64)]) {
 #[allow(clippy::too_many_arguments)]
 fn serialize_payload(
     host: &str,
+    range_spec: &str,
     label: &str,
     start_ts: i64,
     end_ts: i64,
     bucket_secs: i64,
+    sample_secs: i64,
+    mem_total_kb: u64,
+    swap_total_kb: u64,
+    raw_start_ts: Option<i64>,
     series: &[SeriesPoint],
     spikes: &[SpikePoint],
     anomalies: &[AnomalyPoint],
@@ -616,12 +926,17 @@ fn serialize_payload(
     boots: &[BootRow],
     proc_events: &[ProcEventRow],
     snapshots: &[SnapPoint],
+    app_series: &[AppSeriesEntry],
 ) -> String {
-    let mut j = String::with_capacity(series.len() * 64 + 4096);
+    let mut j = String::with_capacity(series.len() * 88 + 8192);
+    let raw_start = raw_start_ts
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".into());
     let _ = write!(
         j,
-        "{{\"host\":{},\"range\":{},\"start_ts\":{start_ts},\"end_ts\":{end_ts},\"bucket_secs\":{bucket_secs},\"series\":[",
+        "{{\"host\":{},\"range_spec\":{},\"range\":{},\"start_ts\":{start_ts},\"end_ts\":{end_ts},\"bucket_secs\":{bucket_secs},\"sample_secs\":{sample_secs},\"mem_total_kb\":{mem_total_kb},\"swap_total_kb\":{swap_total_kb},\"raw_start_ts\":{raw_start},\"series\":[",
         json_escape(host),
+        json_escape(range_spec),
         json_escape(label)
     );
     for (i, s) in series.iter().enumerate() {
@@ -630,7 +945,7 @@ fn serialize_payload(
         }
         let _ = write!(
             j,
-            "[{},{},{},{},{},{},{},{},{},{}]",
+            "[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
             s.ts,
             json_num(s.cpu_avg),
             json_num(s.cpu_max),
@@ -640,7 +955,14 @@ fn serialize_payload(
             json_num(s.swap_max),
             json_num(s.load_avg),
             json_opt_num(s.temp_avg),
-            json_opt_num(s.temp_max)
+            json_opt_num(s.temp_max),
+            s.swap_in_kb,
+            s.swap_out_kb,
+            json_opt_num(s.psi_some_avg),
+            json_opt_num(s.psi_some_max),
+            json_opt_num(s.psi_full_avg),
+            json_opt_num(s.psi_full_max),
+            s.throttle_events
         );
     }
     j.push_str("],\"spikes\":[");
@@ -750,7 +1072,21 @@ fn serialize_payload(
         push_procs_json(&mut j, &sn.procs);
         j.push('}');
     }
-    j.push_str("]}");
+    j.push_str("],\"app_series\":{");
+    for (i, (name, pts)) in app_series.iter().enumerate() {
+        if i > 0 {
+            j.push(',');
+        }
+        let _ = write!(j, "{}:[", json_escape(name));
+        for (k, (ts, mb, cpu)) in pts.iter().enumerate() {
+            if k > 0 {
+                j.push(',');
+            }
+            let _ = write!(j, "[{ts},{mb},{}]", json_num(*cpu));
+        }
+        j.push(']');
+    }
+    j.push_str("}}");
     j
 }
 
@@ -799,7 +1135,7 @@ button {{ cursor: pointer; }}
 button:hover {{ border-color: var(--accent); }}
 button.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
 .kpis {{
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px; margin: 18px 0;
 }}
 .card {{
@@ -817,7 +1153,8 @@ button.active {{ background: var(--accent); color: #fff; border-color: var(--acc
   gap: 8px; margin-bottom: 10px;
 }}
 .legend {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); }}
-.legend label {{ display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }}
+.legend label, .legend > span {{ display: inline-flex; align-items: center; gap: 5px; }}
+.legend label {{ cursor: pointer; }}
 .swatch {{ width: 10px; height: 10px; border-radius: 3px; display: inline-block; }}
 canvas {{ width: 100%; height: 260px; display: block; cursor: crosshair; }}
 .tooltip {{
@@ -853,7 +1190,7 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
   <div class="top">
     <div>
       <div class="brand"><span class="dot"></span>pulse · interactive historical dashboard</div>
-      <h1>{title}</h1>
+      <h1 id="pageTitle">{title}</h1>
       <div class="meta" id="metaLine"></div>
     </div>
     <div class="controls">
@@ -874,6 +1211,7 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
   </div>
 
   <div class="kpis" id="kpiStrip"></div>
+  <div class="card" id="coverageBarWrap" style="margin-bottom:14px;display:none"></div>
 
   <div class="chart-card">
     <div class="chart-head">
@@ -882,6 +1220,7 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
         <label><input type="checkbox" checked onchange="toggleSeries('mem',this.checked)"><span class="swatch" style="background:#3b6ea5"></span>RAM %</label>
         <label><input type="checkbox" checked onchange="toggleSeries('swap',this.checked)"><span class="swatch" style="background:#8a5a8c"></span>Swap %</label>
         <label><input type="checkbox" checked onchange="toggleSeries('temp',this.checked)"><span class="swatch" style="background:#c47f17"></span>Temp °C</label>
+        <label><input type="checkbox" onchange="toggleSeries('psi',this.checked)"><span class="swatch" style="background:#b91c1c"></span>Mem PSI %</label>
         <label><input type="checkbox" onchange="toggleSeries('load',this.checked)"><span class="swatch" style="background:#6b7075"></span>Load ×10</label>
         <label><input type="checkbox" checked onchange="toggleMarkers(this.checked)"><span class="swatch" style="background:#b0533a"></span>Spikes &amp; Anomalies</label>
       </div>
@@ -891,31 +1230,72 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
     <div class="tooltip" id="tip"></div>
   </div>
 
+  <div class="chart-card">
+    <div class="chart-head">
+      <h2 style="margin:0">Memory Pressure (PSI avg10) &amp; Swap Activity Timeline</h2>
+      <div class="legend">
+        <span><span class="swatch" style="background:#c47f17"></span>PSI some (%)</span>
+        <span><span class="swatch" style="background:#b91c1c"></span>PSI full (%)</span>
+        <span><span class="swatch" style="background:#8a5a8c"></span>Swap used (%)</span>
+        <span><span class="swatch" style="background:#2f6f5e"></span>Swap-in (MB)</span>
+        <span><span class="swatch" style="background:#b0533a"></span>Swap-out (MB)</span>
+      </div>
+    </div>
+    <canvas id="psiSwapChart" style="height:150px"></canvas>
+  </div>
+
+  <div class="card" style="margin-bottom:14px" id="procHistoryCard">
+    <div class="chart-head">
+      <h2 style="margin:0">Process Memory History &middot; Group vs Individual Processes</h2>
+      <div class="controls">
+        <select id="procHistorySelect" onchange="selectProcessHistory(this.value)"></select>
+      </div>
+    </div>
+    <div class="hint" id="procHistoryMeta" style="margin-bottom:8px">Select or click any app/process to view its app-group PSS timeline separately from individual PID lifecycle records (never double-counted).</div>
+    <canvas id="procChart" style="height:170px;display:none"></canvas>
+    <div id="procHistoryDetail" style="margin-top:8px"></div>
+  </div>
+
   <div class="grid-2">
     <div class="card">
       <h2>Moment Inspector</h2>
       <div id="inspectorBody" class="hint">Click any spike marker or point on the chart to inspect processes and context at that moment.</div>
     </div>
     <div class="card">
-      <h2>Spikes, Anomalies &amp; Events (<span id="eventCount">0</span>)</h2>
+      <div class="chart-head" style="margin-bottom:6px">
+        <h2 style="margin:0">Spikes, Anomalies &amp; Events (<span id="eventCount">0</span>)</h2>
+        <select id="eventCategory" onchange="renderEventList()">
+          <option value="all">All categories</option>
+          <option value="system">System events (crashes)</option>
+          <option value="anomaly">Anomalies &amp; leaks</option>
+          <option value="spike">Threshold spikes</option>
+        </select>
+      </div>
+      <div class="hint" style="margin-bottom:6px">System events = crash/unclean restart; Spikes = threshold crossings; Anomalies = sustained baseline deviation or leak.</div>
       <div class="list" id="eventList"></div>
     </div>
   </div>
 
   <div class="card" style="margin-bottom:14px">
     <div class="chart-head">
-      <h2 style="margin:0">Process Lifecycle &amp; Growth</h2>
+      <h2 style="margin:0">Process Lifecycle, Growth &amp; Leaks</h2>
       <div class="controls">
         <input type="text" id="procFilter" placeholder="Filter app / script..." oninput="renderProcEvents()">
         <select id="procKind" onchange="renderProcEvents()">
           <option value="all">All kinds</option>
-          <option value="start">start</option>
+          <option value="leak">leak</option>
           <option value="growth">growth</option>
+          <option value="start">start</option>
           <option value="stop">stop</option>
         </select>
       </div>
     </div>
     <div class="list" id="procTableWrap"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px" id="offendersCard">
+    <h2>Recurring Offenders &middot; Process Fingerprinting</h2>
+    <div id="offendersWrap"></div>
   </div>
 
   <div class="card">
@@ -929,8 +1309,9 @@ td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
 <script>
 let D = JSON.parse(document.getElementById('pulse-data').textContent);
 const IS_LIVE = window.location.protocol === 'http:' || window.location.protocol === 'https:';
-// Series row format: [ts, cpu_avg, cpu_max, mem_avg, mem_max, swap_avg, swap_max, load_avg, temp_avg, temp_max]
-const vis = {{ cpu: true, mem: true, swap: true, temp: true, load: false }};
+// Series row format: [ts, cpu_avg, cpu_max, mem_avg, mem_max, swap_avg, swap_max, load_avg, temp_avg, temp_max, swap_in_kb, swap_out_kb, psi_some_avg, psi_some_max, psi_full_avg, psi_full_max, throttle_events]
+const vis = {{ cpu: true, mem: true, swap: true, temp: true, psi: false, load: false }};
+let selectedProcName = null;
 let showMarkers = true;
 let viewStart = D.start_ts;
 let viewEnd = D.end_ts;
@@ -961,32 +1342,149 @@ function visibleSeries() {{
 }}
 
 function renderHeaderAndKpis() {{
+  const heading = `${{D.host || 'pulse'}} · ${{D.range || ''}}`;
+  const titleEl = document.getElementById('pageTitle');
+  if (titleEl) titleEl.textContent = heading;
+  document.title = `pulse · ${{heading}}`;
   const pts = visibleSeries();
-  document.getElementById('metaLine').textContent =
-    `${{pts.length}} point(s) · ${{fmtTime(viewStart)}} to ${{fmtTime(viewEnd)}} · bucket ${{D.bucket_secs}}s`;
+  const hasRange = Number.isFinite(viewStart) && Number.isFinite(viewEnd);
+  document.getElementById('metaLine').textContent = hasRange
+    ? `${{pts.length}} point(s) · ${{fmtTime(viewStart)}} to ${{fmtTime(viewEnd)}} · bucket ${{D.bucket_secs || 0}}s`
+    : `${{pts.length}} point(s)`;
   if (!pts.length) {{
     document.getElementById('kpiStrip').innerHTML = '<div class="card">No samples in range.</div>';
+    const cb = document.getElementById('coverageBarWrap');
+    if (cb) {{ cb.style.display = 'none'; cb.innerHTML = ''; }}
     return;
   }}
-  let cpuSum = 0, cpuMax = 0, memSum = 0, memMax = 0, swapMax = 0, tempSum = 0, tempN = 0, tempMax = -Infinity;
+  let cpuSum = 0, cpuMax = 0, memSum = 0, memMax = 0, swapMax = 0, swapInKb = 0, swapOutKb = 0, tempSum = 0, tempN = 0, tempMax = -Infinity, psiSomeSum = 0, psiSomeN = 0, psiSomeMax = -1, psiFullSum = 0, psiFullN = 0, psiFullMax = -1, throttleSum = 0;
   for (const p of pts) {{
     cpuSum += p[1]; cpuMax = Math.max(cpuMax, p[2]);
     memSum += p[3]; memMax = Math.max(memMax, p[4]);
     swapMax = Math.max(swapMax, p[6]);
+    swapInKb += (p[10] || 0);
+    swapOutKb += (p[11] || 0);
     if (p[8] !== null) {{ tempSum += p[8]; tempN++; }}
     if (p[9] !== null) tempMax = Math.max(tempMax, p[9]);
+    if (p[12] !== null && p[12] !== undefined) {{ psiSomeSum += p[12]; psiSomeN++; }}
+    if (p[13] !== null && p[13] !== undefined) psiSomeMax = Math.max(psiSomeMax, p[13]);
+    if (p[14] !== null && p[14] !== undefined) {{ psiFullSum += p[14]; psiFullN++; }}
+    if (p[15] !== null && p[15] !== undefined) psiFullMax = Math.max(psiFullMax, p[15]);
+    throttleSum += (p[16] || 0);
   }}
   const n = pts.length;
+  const lastPt = pts[n - 1];
+  // Compute real sample coverage in [viewStart, viewEnd] excluding missing/suspended intervals
+  const spanSecs = Math.max(1, (viewEnd || pts[n - 1][0]) - (viewStart || pts[0][0]));
+  const stepSecs = Math.max(1, D.bucket_secs || D.sample_secs || 10);
+  let coveredSecs = 0;
+  for (let i = 0; i < n; i++) {{
+    if (i === 0) {{
+      coveredSecs += stepSecs;
+    }} else {{
+      const dt = pts[i][0] - pts[i - 1][0];
+      if (dt <= gapBreakThreshold(pts[i][0])) coveredSecs += dt;
+      else coveredSecs += stepSecs;
+    }}
+  }}
+  coveredSecs = Math.min(spanSecs, coveredSecs);
+  const covPct = Math.round((coveredSecs / spanSecs) * 100);
+  const gapSecs = Math.max(0, spanSecs - coveredSecs);
+  const covSub = gapSecs >= 120
+    ? `${{fmtDur(coveredSecs)}} / ${{fmtDur(spanSecs)}} · ${{fmtDur(gapSecs)}} gap`
+    : `${{fmtDur(coveredSecs)}} / ${{fmtDur(spanSecs)}}`;
+  const covStyle = covPct < 80 ? ' style="color:var(--warn)"' : '';
+
+  const winA = viewStart || pts[0][0], winB = viewEnd || pts[n - 1][0];
+  const mergeIntervalSecs = intervals => {{
+    if (!intervals.length) return 0;
+    intervals.sort((a, b) => a[0] - b[0]);
+    let total = 0, curA = intervals[0][0], curB = intervals[0][1];
+    for (let i = 1; i < intervals.length; i++) {{
+      if (intervals[i][0] <= curB) curB = Math.max(curB, intervals[i][1]);
+      else {{ total += curB - curA; curA = intervals[i][0]; curB = intervals[i][1]; }}
+    }}
+    return total + (curB - curA);
+  }};
+  const suspIv = [], shutIv = [], failIv = [];
+  for (const g of D.gaps) {{
+    const a = Math.max(winA, g.start_ts), b = Math.min(winB, g.end_ts);
+    if (b <= a) continue;
+    if (g.kind === 'suspend') suspIv.push([a, b]);
+    else if (g.kind === 'clean_shutdown') shutIv.push([a, b]);
+    else if (g.kind === 'system_crash' || g.kind === 'daemon_failure' || g.kind === 'daemon_stopped' || g.kind === 'stall') failIv.push([a, b]);
+  }}
+  const suspSecs = mergeIntervalSecs(suspIv);
+  const shutSecs = mergeIntervalSecs(shutIv);
+  const failSecs = mergeIntervalSecs(failIv);
+  const knownGapSecs = Math.min(Math.max(0, spanSecs - coveredSecs), suspSecs + shutSecs + failSecs);
+  const scaleKnown = (suspSecs + shutSecs + failSecs) > 0 ? knownGapSecs / (suspSecs + shutSecs + failSecs) : 1;
+  const suspDisp = Math.round(suspSecs * scaleKnown);
+  const shutDisp = Math.round(shutSecs * scaleKnown);
+  const failDisp = Math.round(failSecs * scaleKnown);
+  const unknownDisp = Math.max(0, spanSecs - coveredSecs - suspDisp - shutDisp - failDisp);
+
+  const memCapGb = (D.mem_total_kb || 0) / 1048576;
+  const swapCapGb = (D.swap_total_kb || 0) / 1048576;
+  const lastSwapPct = lastPt[5];
+  const lastSwapGb = swapCapGb > 0 ? (lastSwapPct / 100 * swapCapGb).toFixed(1) : null;
+  const peakSwapGb = swapCapGb > 0 ? (swapMax / 100 * swapCapGb).toFixed(1) : null;
+  const ramSub = memCapGb > 0
+    ? `peak ${{memMax.toFixed(0)}}% of ${{memCapGb.toFixed(1)}} GB`
+    : `peak ${{memMax.toFixed(0)}}%`;
+  const swapCapLine = swapCapGb > 0
+    ? `Now ${{lastSwapGb}}/${{swapCapGb.toFixed(1)}} GB · Peak ${{swapMax.toFixed(0)}}% (${{peakSwapGb}} GB)`
+    : `Peak ${{swapMax.toFixed(0)}}% in window`;
+  const swapIoLine = (swapInKb + swapOutKb > 0)
+    ? `I/O: ${{(swapInKb / 1024).toFixed(0)}} MB in / ${{(swapOutKb / 1024).toFixed(0)}} MB out`
+    : 'I/O: Idle (0 MB)';
+  const psiVal = psiSomeN ? `${{(psiSomeSum / psiSomeN).toFixed(2)}}%` : 'n/a';
+  const psiSub = psiSomeN
+    ? `some pk ${{psiSomeMax.toFixed(1)}}% · full ${{psiFullN ? (psiFullSum / psiFullN).toFixed(2) : '0.00'}}% avg / ${{psiFullMax >= 0 ? psiFullMax.toFixed(1) : '0.0'}}% pk`
+    : 'requires /proc/pressure/memory';
+  const tempSub = tempMax > -100
+    ? (throttleSum > 0 ? `peak ${{tempMax.toFixed(0)}}°C · ${{throttleSum}} throttles` : `peak ${{tempMax.toFixed(0)}}°C · no throttling`)
+    : 'no sensor';
   const kpis = [
-    ['CPU avg', (cpuSum / n).toFixed(1) + '%', `peak ${{cpuMax.toFixed(0)}}%`],
-    ['RAM avg', (memSum / n).toFixed(1) + '%', `peak ${{memMax.toFixed(0)}}%`],
-    ['Swap peak', swapMax.toFixed(0) + '%', 'max in window'],
-    ['Temp', tempN ? (tempSum / tempN).toFixed(0) + '°C' : 'n/a', tempMax > -100 ? `peak ${{tempMax.toFixed(0)}}°C` : 'no sensor'],
-    ['Spikes / Anomalies', `${{D.spikes.length}} / ${{D.anomalies.length}}`, `${{D.events.length}} system event(s)`]
+    ['Coverage', `${{covPct}}%`, covSub, covStyle],
+    ['CPU avg', (cpuSum / n).toFixed(1) + '%', `peak ${{cpuMax.toFixed(0)}}%`, ''],
+    ['RAM avg', (memSum / n).toFixed(1) + '%', ramSub, ''],
+    ['Swap Used (latest)', `${{lastSwapPct.toFixed(1)}}%`, `${{swapCapLine}} · ${{swapIoLine}}`, swapInKb + swapOutKb > 0 ? ' style="color:var(--warn)"' : ''],
+    ['Memory PSI (some avg10)', psiVal, psiSub, psiFullMax >= 5 ? ' style="color:var(--warn)"' : ''],
+    ['Temp', tempN ? (tempSum / tempN).toFixed(0) + '°C' : 'n/a', tempSub, throttleSum > 0 ? ' style="color:var(--warn)"' : ''],
+    ['Spikes / Anomalies', `${{D.spikes.length}} / ${{D.anomalies.length}}`, `${{D.events.length}} system crash/daemon event(s)`, '']
   ];
-  document.getElementById('kpiStrip').innerHTML = kpis.map(([l,v,s]) =>
-    `<div class="card"><div class="card-label">${{l}}</div><div class="card-val">${{v}}</div><div class="card-sub">${{s}}</div></div>`
+  document.getElementById('kpiStrip').innerHTML = kpis.map(([l,v,s,st]) =>
+    `<div class="card"><div class="card-label">${{l}}</div><div class="card-val"${{st}}>${{v}}</div><div class="card-sub">${{s}}</div></div>`
   ).join('');
+
+  // 5-way coverage breakdown bar (Monitored / Suspended / Shutdown / Collector failure / Unknown missing)
+  const cb = document.getElementById('coverageBarWrap');
+  if (cb) {{
+    const slices = [
+      ['Monitored', coveredSecs, '#2f6f5e'],
+      ['Suspended', suspDisp, '#3b6ea5'],
+      ['Shutdown', shutDisp, '#6b7075'],
+      ['Collector failure', failDisp, '#b0533a'],
+      ['Unknown missing', unknownDisp, '#d8d5cd'],
+    ];
+    const barSegs = slices
+      .filter(s => s[1] > 0)
+      .map(([lbl, sec, col]) => {{
+        const w = (sec / spanSecs) * 100;
+        return `<div title="${{lbl}}: ${{fmtDur(sec)}} (${{w.toFixed(1)}}%)" style="width:${{w.toFixed(3)}}%;background:${{col}};height:10px"></div>`;
+      }}).join('');
+    const leg = slices
+      .filter(s => s[1] >= 60 || s[0] === 'Monitored')
+      .map(([lbl, sec, col]) => {{
+        const pct = ((sec / spanSecs) * 100).toFixed(sec / spanSecs < 0.01 && sec > 0 ? 1 : 0);
+        return `<span style="display:inline-flex;align-items:center;gap:5px"><span class="swatch" style="background:${{col}}"></span>${{lbl}} <b>${{pct}}%</b> (${{fmtDur(sec)}})</span>`;
+      }}).join('');
+    cb.style.display = 'block';
+    cb.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><span style="font-size:12px;font-weight:600;color:var(--muted)">Time-window coverage breakdown</span><span class="hint">Window: ${{fmtDur(spanSecs)}}</span></div>
+      <div style="display:flex;width:100%;border-radius:6px;overflow:hidden;background:#ece9e1;margin-bottom:8px">${{barSegs}}</div>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--muted)">${{leg}}</div>`;
+  }}
 }}
 
 function toggleSeries(k, on) {{ vis[k] = on; drawChart(); }}
@@ -997,6 +1495,44 @@ function zoomLastHours(h) {{
   viewStart = Math.max(D.start_ts, end - h * 3600);
   viewEnd = end;
   renderHeaderAndKpis(); drawChart();
+}}
+
+function gapBreakThreshold(ts) {{
+  const isSummary = D.raw_start_ts === null || ts < D.raw_start_ts;
+  return isSummary ? 172800 : Math.max((D.bucket_secs || 10) * 4, 180);
+}}
+
+function chartGapsFor(pts, t0, t1) {{
+  const out = [];
+  for (const g of D.gaps) {{
+    if (g.end_ts < t0 || g.start_ts > t1) continue;
+    out.push(g);
+  }}
+  // Also highlight unrecorded data discontinuities so lines never bridge missing periods silently.
+  for (let i = 1; i < pts.length; i++) {{
+    const a = pts[i - 1][0], b = pts[i][0];
+    const dt = b - a;
+    if (dt <= gapBreakThreshold(b)) continue;
+    const covered = out.some(g => g.start_ts <= b && g.end_ts >= a);
+    if (!covered) {{
+      out.push({{
+        start_ts: a,
+        end_ts: b,
+        duration_secs: dt,
+        kind: 'no_data',
+        detail: 'No samples recorded during this interval'
+      }});
+    }}
+  }}
+  return out;
+}}
+
+function gapStyle(kind) {{
+  if (kind === 'suspend') return {{ fill: 'rgba(59, 110, 165, 0.12)', stroke: 'rgba(59, 110, 165, 0.45)', text: '#2e5782', short: 'SUSPENDED', full: 'SYSTEM SUSPENDED' }};
+  if (kind === 'system_crash' || kind === 'daemon_failure') return {{ fill: 'rgba(176, 83, 58, 0.14)', stroke: 'rgba(176, 83, 58, 0.50)', text: '#993d27', short: 'CRASH', full: kind === 'system_crash' ? 'SYSTEM CRASH GAP' : 'DAEMON FAILURE' }};
+  if (kind === 'clean_shutdown') return {{ fill: 'rgba(107, 112, 117, 0.12)', stroke: 'rgba(107, 112, 117, 0.40)', text: '#4f5458', short: 'OFF', full: 'POWERED OFF' }};
+  if (kind === 'daemon_stopped' || kind === 'stall') return {{ fill: 'rgba(107, 112, 117, 0.12)', stroke: 'rgba(107, 112, 117, 0.40)', text: '#4f5458', short: 'PAUSED', full: kind === 'stall' ? 'COLLECTOR STALL' : 'MONITOR PAUSED' }};
+  return {{ fill: 'rgba(107, 112, 117, 0.09)', stroke: 'rgba(107, 112, 117, 0.35)', text: '#5e6468', short: 'NO DATA', full: 'NO DATA' }};
 }}
 
 function drawChart() {{
@@ -1015,9 +1551,11 @@ function drawChart() {{
   const pts = visibleSeries();
   if (!pts.length) return;
 
-  const t0 = pts[0][0], t1 = Math.max(t0 + 1, pts[pts.length - 1][0]);
+  const t0 = Number.isFinite(viewStart) ? Math.min(viewStart, pts[0][0]) : pts[0][0];
+  const t1 = Math.max(t0 + 1, Number.isFinite(viewEnd) ? Math.max(viewEnd, pts[pts.length - 1][0]) : pts[pts.length - 1][0]);
   const xOf = ts => pad.l + ((ts - t0) / (t1 - t0)) * cw;
   const yOf = val => pad.t + ch - (Math.max(0, Math.min(100, val)) / 100) * ch;
+  const visGaps = chartGapsFor(pts, t0, t1);
 
   // Grid lines
   ctx.strokeStyle = '#ece9e1';
@@ -1030,16 +1568,66 @@ function drawChart() {{
     ctx.fillText(yv + '%', 6, y + 4);
   }}
 
-  // Monitoring gaps shaded bands
-  for (const g of D.gaps) {{
-    if (g.end_ts < t0 || g.start_ts > t1) continue;
+  // Monitoring & suspend gaps: shaded bands + dashed boundaries + centered annotation
+  for (const g of visGaps) {{
+    const st = gapStyle(g.kind);
     const gx1 = Math.max(pad.l, xOf(g.start_ts));
     const gx2 = Math.min(W - pad.r, xOf(g.end_ts));
-    ctx.fillStyle = 'rgba(176, 83, 58, 0.08)';
-    ctx.fillRect(gx1, pad.t, Math.max(2, gx2 - gx1), ch);
+    const bw = Math.max(2, gx2 - gx1);
+    ctx.fillStyle = st.fill;
+    ctx.fillRect(gx1, pad.t, bw, ch);
+
+    // Subtle diagonal hatch for suspended/offline intervals
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(gx1, pad.t, bw, ch);
+    ctx.clip();
+    ctx.strokeStyle = st.stroke;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 1;
+    for (let sx = gx1 - ch; sx < gx2 + ch; sx += 12) {{
+      ctx.beginPath();
+      ctx.moveTo(sx, pad.t + ch);
+      ctx.lineTo(sx + ch, pad.t);
+      ctx.stroke();
+    }}
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = st.stroke;
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(gx1, pad.t); ctx.lineTo(gx1, pad.t + ch);
+    ctx.moveTo(gx2, pad.t); ctx.lineTo(gx2, pad.t + ch);
+    ctx.stroke();
+    ctx.restore();
+
+    if (bw >= 54) {{
+      const label = bw >= 140 ? `${{st.full}} · ${{fmtDur(g.duration_secs)}}` : st.short;
+      ctx.save();
+      ctx.font = '600 10px system-ui, sans-serif';
+      const tw = ctx.measureText(label).width;
+      const cx = gx1 + bw / 2;
+      const cy = pad.t + ch / 2;
+      if (tw + 14 <= bw) {{
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+        ctx.fillRect(cx - tw / 2 - 6, cy - 10, tw + 12, 20);
+        ctx.strokeStyle = st.stroke;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx - tw / 2 - 6, cy - 10, tw + 12, 20);
+        ctx.fillStyle = st.text;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, cy);
+      }}
+      ctx.restore();
+    }}
   }}
 
   // Time labels
+  ctx.fillStyle = '#7d8387';
+  ctx.font = '11px system-ui, sans-serif';
   const ticks = 5;
   for (let i = 0; i <= ticks; i++) {{
     const ts = Math.round(t0 + (t1 - t0) * (i / ticks));
@@ -1047,16 +1635,29 @@ function drawChart() {{
     ctx.fillText(fmtClock(ts).slice(0,5), Math.min(W - 44, Math.max(pad.l, x - 16)), H - 6);
   }}
 
+  function hasGapBetween(a, b) {{
+    if (b - a > gapBreakThreshold(b)) return true;
+    for (const g of visGaps) {{
+      if (g.start_ts < b && g.end_ts > a) return true;
+    }}
+    return false;
+  }}
+
   function plot(idx, color, scaleFn) {{
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.75;
     ctx.beginPath();
     let started = false;
+    let prevTs = null;
     for (const p of pts) {{
       const v = p[idx];
-      if (v === null || v === undefined) {{ started = false; continue; }}
+      if (v === null || v === undefined) {{ started = false; prevTs = null; continue; }}
+      if (prevTs !== null && hasGapBetween(prevTs, p[0])) {{
+        started = false;
+      }}
       const x = xOf(p[0]), y = yOf(scaleFn ? scaleFn(v) : v);
       if (!started) {{ ctx.moveTo(x, y); started = true; }} else ctx.lineTo(x, y);
+      prevTs = p[0];
     }}
     ctx.stroke();
   }}
@@ -1065,6 +1666,7 @@ function drawChart() {{
   if (vis.mem) plot(3, '#3b6ea5');
   if (vis.swap) plot(5, '#8a5a8c');
   if (vis.temp) plot(8, '#c47f17');
+  if (vis.psi) plot(12, '#b91c1c');
   if (vis.load) plot(7, '#6b7075', v => v * 10);
 
   if (showMarkers) {{
@@ -1108,6 +1710,92 @@ function drawChart() {{
     const xA = Math.min(dragStartX, dragCurX), xB = Math.max(dragStartX, dragCurX);
     ctx.fillRect(xA, pad.t, xB - xA, ch);
   }}
+  drawPsiSwapChart(pts, t0, t1, visGaps);
+}}
+
+function drawPsiSwapChart(pts, t0, t1, visGaps) {{
+  const c = document.getElementById('psiSwapChart');
+  if (!c) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = c.getBoundingClientRect();
+  const H = 150;
+  c.width = Math.max(300, Math.floor(rect.width * dpr));
+  c.height = Math.floor(H * dpr);
+  const ctx = c.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const W = rect.width;
+  const pad = {{ l: 42, r: 16, t: 10, b: 22 }};
+  const cw = W - pad.l - pad.r, ch = H - pad.t - pad.b;
+  ctx.clearRect(0, 0, W, H);
+  if (!pts.length) return;
+
+  const xOf = ts => pad.l + ((ts - t0) / Math.max(1, t1 - t0)) * cw;
+  const yPct = val => pad.t + ch - (Math.max(0, Math.min(100, val)) / 100) * ch;
+
+  ctx.strokeStyle = '#ece9e1';
+  ctx.lineWidth = 1;
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.fillStyle = '#7d8387';
+  for (const yv of [0, 50, 100]) {{
+    const y = yPct(yv);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    ctx.fillText(yv + '%', 6, y + 3);
+  }}
+
+  for (const g of visGaps) {{
+    const st = gapStyle(g.kind);
+    const gx1 = Math.max(pad.l, xOf(g.start_ts)), gx2 = Math.min(W - pad.r, xOf(g.end_ts));
+    ctx.fillStyle = st.fill;
+    ctx.fillRect(gx1, pad.t, Math.max(2, gx2 - gx1), ch);
+  }}
+
+  // Swap-in / Swap-out activity bars (auto-scaled to max I/O MB in window)
+  let maxIoMb = 1;
+  for (const p of pts) maxIoMb = Math.max(maxIoMb, (p[10] || 0) / 1024, (p[11] || 0) / 1024);
+  for (const p of pts) {{
+    const x = xOf(p[0]);
+    const inMb = (p[10] || 0) / 1024, outMb = (p[11] || 0) / 1024;
+    if (inMb > 0) {{
+      const bh = Math.max(2, (inMb / maxIoMb) * ch * 0.45);
+      ctx.fillStyle = 'rgba(47, 111, 94, 0.55)';
+      ctx.fillRect(x - 2, pad.t + ch - bh, 2, bh);
+    }}
+    if (outMb > 0) {{
+      const bh = Math.max(2, (outMb / maxIoMb) * ch * 0.45);
+      ctx.fillStyle = 'rgba(176, 83, 58, 0.65)';
+      ctx.fillRect(x, pad.t + ch - bh, 2, bh);
+    }}
+  }}
+
+  const hasGapBetween = (a, b) => {{
+    if (b - a > gapBreakThreshold(b)) return true;
+    for (const g of visGaps) if (g.start_ts < b && g.end_ts > a) return true;
+    return false;
+  }};
+  const plotLine = (idx, color) => {{
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    let started = false, prevTs = null;
+    for (const p of pts) {{
+      const v = p[idx];
+      if (v === null || v === undefined) {{ started = false; prevTs = null; continue; }}
+      if (prevTs !== null && hasGapBetween(prevTs, p[0])) started = false;
+      const x = xOf(p[0]), y = yPct(v);
+      if (!started) {{ ctx.moveTo(x, y); started = true; }} else ctx.lineTo(x, y);
+      prevTs = p[0];
+    }}
+    ctx.stroke();
+  }};
+  plotLine(5, '#8a5a8c');  // Swap used %
+  plotLine(12, '#c47f17'); // PSI some avg10
+  plotLine(14, '#b91c1c'); // PSI full avg10
+
+  ctx.fillStyle = '#7d8387';
+  for (let i = 0; i <= 5; i++) {{
+    const ts = Math.round(t0 + (t1 - t0) * (i / 5));
+    ctx.fillText(fmtClock(ts).slice(0,5), Math.min(W - 44, Math.max(pad.l, xOf(ts) - 16)), H - 5);
+  }}
 }}
 
 function nearestPoint(pts, targetTs) {{
@@ -1148,10 +1836,72 @@ function inspectMoment(ts, explicitSpike, explicitAnomaly, explicitEvent) {{
 
   if (pt) {{
     const tempStr = pt[8] !== null ? `${{pt[8].toFixed(0)}}°C (peak ${{pt[9].toFixed(0)}}°C)` : 'n/a';
-    html += `<div class="hint" style="margin-bottom:8px">CPU <b>${{pt[1].toFixed(1)}}%</b> (peak ${{pt[2].toFixed(0)}}%) &middot; RAM <b>${{pt[3].toFixed(1)}}%</b> &middot; Swap <b>${{pt[5].toFixed(0)}}%</b> &middot; Load <b>${{pt[7].toFixed(2)}}</b> &middot; Temp <b>${{tempStr}}</b></div>`;
+    const sio = (pt[10] || 0) + (pt[11] || 0);
+    const swapIoStr = sio > 0
+      ? ` (${{((pt[10] || 0) / 1024).toFixed(1)}} MB in / ${{((pt[11] || 0) / 1024).toFixed(1)}} MB out)`
+      : (pt[5] > 0 ? ' (idle)' : '');
+    const psiStr = (pt[12] !== null && pt[12] !== undefined)
+      ? ` &middot; PSI some <b>${{pt[12].toFixed(1)}}%</b> / full <b>${{(pt[14] || 0).toFixed(1)}}%</b>`
+      : '';
+    const throtStr = (pt[16] || 0) > 0 ? ` &middot; <span class="pill warn">${{pt[16]}} throttle</span>` : '';
+    html += `<div class="hint" style="margin-bottom:8px">CPU <b>${{pt[1].toFixed(1)}}%</b> (peak ${{pt[2].toFixed(0)}}%) &middot; RAM <b>${{pt[3].toFixed(1)}}%</b> &middot; Swap used <b>${{pt[5].toFixed(0)}}%</b>${{swapIoStr}} &middot; Load <b>${{pt[7].toFixed(2)}}</b> &middot; Temp <b>${{tempStr}}</b>${{psiStr}}${{throtStr}}</div>`;
   }}
 
-  if (anom) html += `<div style="margin-bottom:8px;font-size:12px">${{esc(anom.detail)}}</div>`;
+  // Structured Anomaly Investigation Timeline (Before / During / Contributors / After / Confidence)
+  const prePts = D.series.filter(p => p[0] >= ts - 600 && p[0] < ts - 60);
+  const durPts = D.series.filter(p => Math.abs(p[0] - ts) <= 60);
+  const postPts = D.series.filter(p => p[0] > ts + 60 && p[0] <= ts + 600);
+  const avgIdx = (arr, i) => arr.length ? arr.reduce((a, b) => a + b[i], 0) / arr.length : null;
+  const maxIdx = (arr, i) => arr.length ? Math.max(...arr.map(b => b[i])) : null;
+  const preMem = avgIdx(prePts, 3), preCpu = avgIdx(prePts, 1);
+  const preTemps = prePts.filter(p => p[8] !== null).map(p => p[8]);
+  const preTemp = preTemps.length ? preTemps.reduce((a, b) => a + b, 0) / preTemps.length : null;
+  const beforeStr = prePts.length
+    ? `RAM ${{preMem.toFixed(0)}}% avg, CPU ${{preCpu.toFixed(0)}}% avg${{preTemp !== null ? `, ${{preTemp.toFixed(0)}}°C` : ''}}`
+    : 'No samples in preceding 10m';
+  const durMem = maxIdx(durPts, 4), durCpu = maxIdx(durPts, 2);
+  const durTemps = durPts.filter(p => p[9] !== null).map(p => p[9]);
+  const durTemp = durTemps.length ? Math.max(...durTemps) : null;
+  const durThrot = durPts.reduce((a, b) => a + (b[16] || 0), 0);
+  const duringStr = durPts.length
+    ? `RAM ${{durMem.toFixed(0)}}% peak, CPU ${{durCpu.toFixed(0)}}% peak${{durTemp !== null ? `, ${{durTemp.toFixed(0)}}°C` : ''}}${{durThrot > 0 ? ` (${{durThrot}} throttle events)` : ''}}`
+    : (spike ? spike.reason : (anom ? anom.detail : 'Sparse point'));
+  const postMem = avgIdx(postPts, 3), postCpu = avgIdx(postPts, 1);
+  let afterStr = 'No samples in following 10m';
+  if (postPts.length) {{
+    const elevated = postMem >= 75 || (preMem !== null && postMem >= preMem + 10);
+    afterStr = elevated
+      ? `Memory remained elevated at ${{postMem.toFixed(0)}}% avg (CPU ${{postCpu.toFixed(0)}}% avg)`
+      : `Recovered to RAM ${{postMem.toFixed(0)}}% avg, CPU ${{postCpu.toFixed(0)}}% avg`;
+  }}
+  const contribList = [];
+  for (const pe of nearbyProcEvents.filter(x => x.kind === 'leak' || x.kind === 'growth' || x.kind === 'start').slice(0, 3)) {{
+    contribList.push(`${{pe.identity}} (${{pe.kind}})`);
+  }}
+  if (!contribList.length && procs.length) {{
+    contribList.push(procs.slice(0, 3).map(x => `${{x[0]}} (${{x[2]}} MB)`).join(', '));
+  }}
+  const contribStr = contribList.length ? contribList.join('; ') : 'No standout process change recorded';
+  const expPts = Math.max(1, 1200 / Math.max(10, D.bucket_secs || 10));
+  const winCov = Math.min(100, Math.round(((prePts.length + durPts.length + postPts.length) / expPts) * 100));
+  const confLvl = (winCov >= 70 && prePts.length && postPts.length) ? 'High'
+    : (winCov >= 30 && (prePts.length || postPts.length)) ? 'Medium' : 'Low';
+  html += `<div style="background:#f8f7f3;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0;font-size:12px;line-height:1.5">
+    <div><b>Before:</b> ${{esc(beforeStr)}}</div>
+    <div><b>During:</b> ${{esc(duringStr)}}</div>
+    <div><b>Suspected contributors:</b> ${{esc(contribStr)}}</div>
+    <div><b>After:</b> ${{esc(afterStr)}}</div>
+    <div><b>Confidence:</b> <span class="pill ${{confLvl === 'High' ? 'good' : (confLvl === 'Low' ? 'warn' : '')}}">${{confLvl}}</span> (${{winCov}}% &plusmn;10m coverage)</div>
+  </div>`;
+
+  if (anom) {{
+    const ratio = anom.baseline > 0 ? (anom.observed / anom.baseline).toFixed(1) + 'x' : 'n/a';
+    const unit = (anom.metric === 'rss_mb' || anom.metric === 'leak_mb') ? ' MB' : (anom.metric === 'temp_c' ? '°C' : (anom.metric === 'load1' ? '' : '%'));
+    html += `<div style="background:#fdf4f1;border:1px solid #e4b4a7;border-radius:8px;padding:8px 10px;margin:8px 0;font-size:12px">
+      <div><b>Why this anomaly fired:</b> ${{esc(anom.subject)}} ${{esc(anom.metric)}} observed <b>${{anom.observed.toFixed(1)}}${{unit}}</b> vs baseline <b>${{anom.baseline.toFixed(1)}}${{unit}}</b> (${{ratio}})</div>
+      <div class="hint" style="margin-top:3px">${{esc(anom.detail)}}</div>
+    </div>`;
+  }}
   if (ev) html += `<pre style="white-space:pre-wrap;font-size:11px;background:#f8f7f3;padding:8px;border-radius:6px">${{esc(ev.detail)}}</pre>`;
 
   if (nearbyProcEvents.length) {{
@@ -1163,10 +1913,10 @@ function inspectMoment(ts, explicitSpike, explicitAnomaly, explicitEvent) {{
   }}
 
   if (procs.length) {{
-    html += `<div style="margin:8px 0 4px;font-size:12px;font-weight:500;color:var(--muted)">Active processes</div>
+    html += `<div style="margin:8px 0 4px;font-size:12px;font-weight:500;color:var(--muted)">Active processes (PSS where available &middot; click app for memory history)</div>
       <table><tr><th>App</th><th class="num">CPU %</th><th class="num">RAM</th></tr>`;
     for (const [name, cpu, mb] of procs) {{
-      html += `<tr><td>${{esc(name)}}</td><td class="num">${{cpu.toFixed(1)}}%</td><td class="num">${{mb}} MB</td></tr>`;
+      html += `<tr style="cursor:pointer" onclick="selectProcessHistory(${{JSON.stringify(name)}})"><td><b>${{esc(name)}}</b></td><td class="num">${{cpu.toFixed(1)}}%</td><td class="num">${{mb}} MB</td></tr>`;
     }}
     html += `</table>`;
   }} else if (spike && spike.detail) {{
@@ -1193,15 +1943,28 @@ function inspectMoment(ts, explicitSpike, explicitAnomaly, explicitEvent) {{
 }}
 
 function renderEventList() {{
+  const catEl = document.getElementById('eventCategory');
+  const cat = catEl ? catEl.value : 'all';
   const items = [];
-  for (const sp of D.spikes) items.push({{ ts: sp.ts, kind: 'spike', label: sp.reason, sub: sp.detail, sp }});
-  for (const an of D.anomalies) items.push({{ ts: an.ts, kind: 'anomaly', label: `${{an.subject}} anomaly`, sub: an.detail, an }});
-  for (const ev of D.events) items.push({{ ts: ev.ts, kind: ev.kind, label: ev.kind, sub: ev.detail.split('\n')[0] || '', ev }});
+  if (cat === 'all' || cat === 'spike') {{
+    for (const sp of D.spikes) items.push({{ ts: sp.ts, kind: 'spike', label: sp.reason, sub: sp.detail, sp }});
+  }}
+  if (cat === 'all' || cat === 'anomaly') {{
+    for (const an of D.anomalies) items.push({{ ts: an.ts, kind: an.metric === 'leak_mb' ? 'leak' : 'anomaly', label: `${{an.subject}} ${{an.metric === 'leak_mb' ? 'leak' : 'anomaly'}}`, sub: an.detail, an }});
+  }}
+  if (cat === 'all' || cat === 'system') {{
+    for (const ev of D.events) items.push({{ ts: ev.ts, kind: ev.kind, label: ev.kind, sub: ev.detail.split('\n')[0] || '', ev }});
+  }}
   items.sort((a, b) => b.ts - a.ts);
   document.getElementById('eventCount').textContent = items.length;
   const el = document.getElementById('eventList');
   if (!items.length) {{
-    el.innerHTML = '<div class="hint" style="padding:10px 0">No spikes, anomalies, or crashes in this range.</div>';
+    el.innerHTML = '<div class="hint" style="padding:10px 0">No matching spikes, anomalies, or system events in this range.</div>';
+    window._evItems = [];
+    if (cat === 'all') {{
+      document.getElementById('inspectorBody').innerHTML =
+        '<span class="hint">Click any spike marker or point on the chart to inspect processes and context at that moment.</span>';
+    }}
     return;
   }}
   el.innerHTML = items.map((it, idx) =>
@@ -1233,14 +1996,254 @@ function renderProcEvents() {{
     el.innerHTML = '<div class="hint" style="padding:10px 0">No matching process lifecycle events.</div>';
     return;
   }}
-  el.innerHTML = `<table><tr><th>Time</th><th>Kind</th><th>Process</th><th class="num">RAM</th><th class="num">CPU</th><th>Detail</th></tr>` +
+  el.innerHTML = `<table><tr><th>Time</th><th>Kind</th><th>PID</th><th>Process</th><th class="num">RAM</th><th class="num">CPU</th><th>Detail</th></tr>` +
     rows.map(r => `<tr style="cursor:pointer" onclick="inspectMoment(${{r.ts}})">
       <td class="mono">${{fmtTime(r.ts)}}</td>
-      <td><span class="pill">${{esc(r.kind)}}</span></td>
+      <td><span class="pill ${{r.kind === 'leak' ? 'warn' : ''}}">${{esc(r.kind)}}</span></td>
+      <td class="mono hint">${{r.pid ? r.pid : 'group'}}</td>
       <td><b>${{esc(r.identity)}}</b></td>
       <td class="num">${{r.rss_mb}} MB</td>
       <td class="num">${{r.cpu.toFixed(0)}}%</td>
       <td class="hint">${{esc(r.detail)}}</td>
+    </tr>`).join('') + `</table>`;
+}}
+
+function renderOffenders() {{
+  const map = new Map();
+  const normKey = raw => raw.endsWith(' (group)') ? raw.slice(0, -8) : raw;
+  const touch = (key, name) => {{
+    const k = normKey(key);
+    const n = normKey(name);
+    if (!map.has(k)) {{
+      const seriesPts = (D.app_series && D.app_series[k]) ? D.app_series[k] : [];
+      const seriesPeak = seriesPts.length ? Math.max(...seriesPts.map(p => p[1])) : 0;
+      map.set(k, {{ key: k, name: n, leaks: 0, growths: 0, anomalies: 0, spikes: 0, peakMb: seriesPeak }});
+    }}
+    return map.get(k);
+  }};
+  for (const p of D.proc_events) {{
+    if (p.kind !== 'leak' && p.kind !== 'growth') continue;
+    const e = touch(p.identity, p.name);
+    if (p.kind === 'leak') e.leaks++;
+    if (p.kind === 'growth') e.growths++;
+    e.peakMb = Math.max(e.peakMb, p.rss_mb || 0);
+  }}
+  for (const a of D.anomalies) {{
+    if (a.scope !== 'app' && a.scope !== 'process') continue;
+    const e = touch(a.subject, a.subject);
+    e.anomalies++;
+    if (a.metric === 'rss_mb' || a.metric === 'leak_mb') e.peakMb = Math.max(e.peakMb, Math.round(a.observed));
+  }}
+  for (const sp of D.spikes) {{
+    for (const [nm, _c, mb] of (sp.procs || []).slice(0, 2)) {{
+      const e = touch(nm, nm);
+      e.spikes++;
+      e.peakMb = Math.max(e.peakMb, mb || 0);
+    }}
+  }}
+  const list = Array.from(map.values())
+    .sort((a, b) => (b.leaks * 10 + b.anomalies * 4 + b.growths * 2 + b.spikes) - (a.leaks * 10 + a.anomalies * 4 + a.growths * 2 + a.spikes) || b.peakMb - a.peakMb)
+    .slice(0, 8);
+  const el = document.getElementById('offendersWrap');
+  if (!list.length) {{
+    el.innerHTML = '<div class="hint">No recurring problematic processes detected in this range.</div>';
+    return;
+  }}
+  el.innerHTML = `<table><tr><th>Process Fingerprint</th><th class="num">Leaks</th><th class="num">Growth Jumps</th><th class="num">Anomalies</th><th class="num">Top-2 in Spikes</th><th class="num">Peak RAM</th></tr>` +
+    list.map(o => `<tr style="cursor:pointer" onclick="document.getElementById('procFilter').value=${{JSON.stringify(o.key)}};renderProcEvents();selectProcessHistory(${{JSON.stringify(o.name)}})">
+      <td><b>${{esc(o.key)}}</b></td>
+      <td class="num">${{o.leaks ? `<span class="pill warn">${{o.leaks}}</span>` : '0'}}</td>
+      <td class="num">${{o.growths}}</td>
+      <td class="num">${{o.anomalies}}</td>
+      <td class="num">${{o.spikes}}</td>
+      <td class="num">${{o.peakMb ? o.peakMb + ' MB' : '—'}}</td>
+    </tr>`).join('') + `</table>`;
+}}
+
+function populateProcessHistorySelect() {{
+  const sel = document.getElementById('procHistorySelect');
+  if (!sel) return;
+  const names = Object.keys(D.app_series || {{}});
+  for (const p of D.proc_events) if (!names.includes(p.name)) names.push(p.name);
+  if (!names.length) {{
+    sel.innerHTML = '<option value="">No tracked apps</option>';
+    document.getElementById('procChart').style.display = 'none';
+    document.getElementById('procHistoryDetail').innerHTML = '';
+    return;
+  }}
+  sel.innerHTML = names.map(n => `<option value="${{esc(n)}}">${{esc(n)}}</option>`).join('');
+  if (!selectedProcName || !names.includes(selectedProcName)) selectedProcName = names[0];
+  sel.value = selectedProcName;
+  selectProcessHistory(selectedProcName);
+}}
+
+function selectProcessHistory(name) {{
+  if (!name) return;
+  selectedProcName = name;
+  const sel = document.getElementById('procHistorySelect');
+  if (sel) {{
+    if (!Array.from(sel.options).some(o => o.value === name)) {{
+      const opt = document.createElement('option');
+      opt.value = name; opt.textContent = name;
+      sel.appendChild(opt);
+    }}
+    sel.value = name;
+  }}
+  const embedded = (D.app_series && D.app_series[name]) ? D.app_series[name] : null;
+  if (embedded && embedded.length) {{
+    renderProcessHistory(name, embedded);
+  }} else if (IS_LIVE) {{
+    fetch('/api/proc?name=' + encodeURIComponent(name) + '&range=' + encodeURIComponent(D.range_spec || '24h'))
+      .then(r => r.ok ? r.json() : null)
+      .then(res => {{
+        if (!res || selectedProcName !== name) return;
+        renderProcessHistory(name, res.points || []);
+      }})
+      .catch(() => renderProcessHistory(name, []));
+  }} else {{
+    renderProcessHistory(name, []);
+  }}
+}}
+
+function renderProcessHistory(name, groupPts) {{
+  const canvas = document.getElementById('procChart');
+  const meta = document.getElementById('procHistoryMeta');
+  const det = document.getElementById('procHistoryDetail');
+  const lower = name.toLowerCase();
+  const evs = D.proc_events.filter(p => p.name.toLowerCase() === lower || p.identity.toLowerCase().startsWith(lower));
+
+  const latestMb = groupPts.length ? groupPts[groupPts.length - 1][1] : null;
+  const peakMb = groupPts.length ? Math.max(...groupPts.map(p => p[1])) : null;
+  const avgMb = groupPts.length ? Math.round(groupPts.reduce((a, b) => a + b[1], 0) / groupPts.length) : null;
+  const leakEvs = evs.filter(e => e.kind === 'leak');
+  const growthEvs = evs.filter(e => e.kind === 'growth');
+  const leakStatus = leakEvs.some(e => e.detail.includes('Confirmed sustained'))
+    ? '<span class="pill warn">Confirmed sustained growth</span>'
+    : leakEvs.length
+      ? '<span class="pill warn">Suspected leak</span>'
+      : growthEvs.length
+        ? '<span class="pill">Ordinary growth</span>'
+        : '<span class="pill good">Stable</span>';
+
+  meta.innerHTML = `<b>${{esc(name)}} (App-Group Total PSS)</b>: Latest <b>${{latestMb !== null ? latestMb + ' MB' : 'n/a'}}</b> &middot; Peak <b>${{peakMb !== null ? peakMb + ' MB' : 'n/a'}}</b> &middot; Avg <b>${{avgMb !== null ? avgMb + ' MB' : 'n/a'}}</b> &middot; Status: ${{leakStatus}} <span class="hint">(App-group total is plotted separately from individual PID rows below)</span>`;
+
+  if (groupPts.length >= 2) {{
+    canvas.style.display = 'block';
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const H = 170;
+    canvas.width = Math.max(300, Math.floor(rect.width * dpr));
+    canvas.height = Math.floor(H * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const pad = {{ l: 54, r: 16, t: 12, b: 24 }};
+    const cw = W - pad.l - pad.r, ch = H - pad.t - pad.b;
+    ctx.clearRect(0, 0, W, H);
+    const t0 = Number.isFinite(viewStart) ? Math.min(viewStart, groupPts[0][0]) : groupPts[0][0];
+    const t1 = Math.max(t0 + 1, Number.isFinite(viewEnd) ? Math.max(viewEnd, groupPts[groupPts.length - 1][0]) : groupPts[groupPts.length - 1][0]);
+    const yMax = Math.max(256, Math.ceil((peakMb || 256) / 256) * 256);
+    const xOf = ts => pad.l + ((ts - t0) / (t1 - t0)) * cw;
+    const yOf = mb => pad.t + ch - (Math.max(0, mb) / yMax) * ch;
+
+    ctx.strokeStyle = '#ece9e1';
+    ctx.fillStyle = '#7d8387';
+    ctx.font = '10px system-ui, sans-serif';
+    for (const frac of [0, 0.5, 1]) {{
+      const val = Math.round(yMax * frac);
+      const y = yOf(val);
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+      ctx.fillText(val >= 1024 ? (val / 1024).toFixed(1) + ' GB' : val + ' MB', 4, y + 3);
+    }}
+
+    // Shade recorded gaps on the process history chart too
+    for (const g of D.gaps) {{
+      if (g.end_ts < t0 || g.start_ts > t1) continue;
+      const st = gapStyle(g.kind);
+      const gx1 = Math.max(pad.l, xOf(g.start_ts)), gx2 = Math.min(W - pad.r, xOf(g.end_ts));
+      ctx.fillStyle = st.fill;
+      ctx.fillRect(gx1, pad.t, Math.max(2, gx2 - gx1), ch);
+    }}
+
+    // Compute natural bucket spacing from the points themselves so normal intervals connect cleanly
+    const diffs = [];
+    for (let i = 1; i < groupPts.length; i++) diffs.push(groupPts[i][0] - groupPts[i - 1][0]);
+    diffs.sort((a, b) => a - b);
+    const medStep = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 360;
+    const breakAfter = Math.max(medStep * 3, 1800);
+    const spansGap = (a, b) => (b - a > breakAfter) || D.gaps.some(g => g.start_ts < b && g.end_ts > a);
+
+    ctx.strokeStyle = '#3b6ea5';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let started = false, prevTs = null;
+    for (const p of groupPts) {{
+      if (prevTs !== null && spansGap(prevTs, p[0])) started = false;
+      const x = xOf(p[0]), y = yOf(p[1]);
+      if (!started) {{ ctx.moveTo(x, y); started = true; }} else ctx.lineTo(x, y);
+      prevTs = p[0];
+    }}
+    ctx.stroke();
+
+    // Draw subtle point dots so even sparse/isolated samples remain clearly visible
+    ctx.fillStyle = '#3b6ea5';
+    for (const p of groupPts) {{
+      ctx.beginPath();
+      ctx.arc(xOf(p[0]), yOf(p[1]), 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }}
+
+    for (const e of evs) {{
+      if (e.ts < t0 || e.ts > t1) continue;
+      const x = xOf(e.ts);
+      ctx.strokeStyle = e.kind === 'leak' ? '#b91c1c' : (e.kind === 'growth' ? '#c47f17' : '#2f6f5e');
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
+      ctx.setLineDash([]);
+    }}
+
+    ctx.fillStyle = '#7d8387';
+    for (let i = 0; i <= 4; i++) {{
+      const ts = Math.round(t0 + (t1 - t0) * (i / 4));
+      ctx.fillText(fmtClock(ts).slice(0,5), Math.min(W - 44, Math.max(pad.l, xOf(ts) - 16)), H - 6);
+    }}
+  }} else {{
+    canvas.style.display = 'none';
+  }}
+
+  // Individual PID breakdown (kept strictly separate from App-Group Total; excludes pid=0 group rows)
+  const pidEvs = evs.filter(e => e.pid > 0);
+  if (!pidEvs.length) {{
+    det.innerHTML = '<div class="hint">No individual process PID lifecycle events recorded for this app in range.</div>';
+    return;
+  }}
+  const byPid = new Map();
+  for (const e of pidEvs) {{
+    const k = `${{e.pid}}:${{e.identity}}`;
+    if (!byPid.has(k)) byPid.set(k, {{ pid: e.pid, identity: e.identity, peakMb: 0, latestMb: e.rss_mb, kinds: [], stopTs: null, lastDetail: e.detail }});
+    const r = byPid.get(k);
+    r.peakMb = Math.max(r.peakMb, e.rss_mb || 0);
+    if (!r.kinds.includes(e.kind)) r.kinds.push(e.kind);
+    if (e.kind === 'stop') r.stopTs = e.ts;
+  }}
+  const postExitNote = stopTs => {{
+    if (!stopTs || groupPts.length < 2) return 'running / unknown';
+    const pre = groupPts.filter(p => p[0] >= stopTs - 600 && p[0] <= stopTs);
+    const post = groupPts.filter(p => p[0] > stopTs && p[0] <= stopTs + 600);
+    if (!pre.length || !post.length) return 'exited (no post-exit samples)';
+    const preAvg = Math.round(pre.reduce((a, b) => a + b[1], 0) / pre.length);
+    const postAvg = Math.round(post.reduce((a, b) => a + b[1], 0) / post.length);
+    return postAvg < preAvg - 64 ? `released (${{preAvg}} -> ${{postAvg}} MB group)` : `group stayed ~${{postAvg}} MB`;
+  }};
+  const pidRows = Array.from(byPid.values()).slice(0, 10);
+  det.innerHTML = `<div class="hint" style="margin-bottom:4px">Individual tracked PIDs (separate from app-group total above):</div>
+    <table><tr><th>PID</th><th>Role / Identity</th><th class="num">Peak PSS</th><th>Events</th><th>Post-exit check</th></tr>` +
+    pidRows.map(r => `<tr>
+      <td class="mono">${{r.pid || 'group'}}</td>
+      <td><b>${{esc(r.identity)}}</b></td>
+      <td class="num">${{r.peakMb}} MB</td>
+      <td>${{r.kinds.map(k => `<span class="pill ${{k === 'leak' ? 'warn' : ''}}">${{esc(k)}}</span>`).join(' ')}}</td>
+      <td class="hint">${{esc(postExitNote(r.stopTs))}}</td>
     </tr>`).join('') + `</table>`;
 }}
 
@@ -1249,17 +2252,30 @@ function renderBootsAndGaps() {{
   if (!D.boots.length) {{
     bw.innerHTML = '<div class="hint">No boot lifecycle rows recorded yet.</div>';
   }} else {{
-    bw.innerHTML = `<table><tr><th>Boot ID</th><th>Started</th><th>State / End Reason</th><th class="num">Uptime</th><th class="num">Restarts / Fails</th><th class="num">Suspends</th></tr>` +
+    bw.innerHTML = `<table><tr><th>Boot ID</th><th>Booted</th><th>Ended / Last seen</th><th>State</th><th class="num">Boot span / Awake</th><th class="num">Restarts / Fails</th><th class="num">Suspends</th></tr>` +
       D.boots.map(b => {{
         const end = b.ended_ts || b.last_seen_ts;
-        const up = Math.max(0, end - b.kernel_boot_ts);
+        const span = Math.max(0, end - b.kernel_boot_ts);
+        const awake = Math.max(0, span - (b.suspend_secs || 0));
+        const monitored = Math.max(0, end - b.first_seen_ts);
+        const preBootOffset = b.first_seen_ts - b.kernel_boot_ts;
+        const clockSkew = b.kernel_boot_ts > b.first_seen_ts + 60 || end < b.kernel_boot_ts;
         const cls = (b.end_reason === 'system_crash') ? 'warn' : 'good';
+        const bootSub = preBootOffset > 300
+          ? `<div class="hint">monitored since ${{fmtTime(b.first_seen_ts)}}</div>`
+          : '';
+        let spanSubParts = [];
+        if (b.suspend_secs > 0) spanSubParts.push(`${{fmtDur(awake)}} awake`);
+        if (preBootOffset > 300) spanSubParts.push(`${{fmtDur(monitored)}} monitored`);
+        const spanSub = spanSubParts.length ? `<div class="hint">${{spanSubParts.join(' · ')}}</div>` : '';
+        const skewBadge = clockSkew ? ' <span class="pill warn">clock skew</span>' : '';
         return `<tr>
           <td class="mono">${{esc(b.boot_id.slice(0,8))}}</td>
-          <td>${{fmtTime(b.first_seen_ts)}}</td>
-          <td><span class="pill ${{cls}}">${{esc(b.end_reason)}}</span></td>
-          <td class="num">${{fmtDur(up)}}</td>
-          <td class="num">${{b.daemon_restarts}} / ${{b.daemon_failures}}</td>
+          <td>${{fmtTime(b.kernel_boot_ts)}}${{bootSub}}</td>
+          <td>${{fmtTime(end)}}</td>
+          <td><span class="pill ${{cls}}">${{esc(b.end_reason)}}</span>${{skewBadge}}</td>
+          <td class="num">${{fmtDur(span)}}${{spanSub}}</td>
+          <td class="num">${{b.restarts}} / ${{b.failures}}</td>
           <td class="num">${{b.suspends}} (${{fmtDur(b.suspend_secs)}})</td>
         </tr>`;
       }}).join('') + `</table>`;
@@ -1275,6 +2291,8 @@ function renderBootsAndGaps() {{
         <td><span class="pill">${{esc(g.kind)}}</span></td>
         <td class="hint">${{esc(g.detail)}}</td>
       </tr>`).join('') + `</table>`;
+  }} else {{
+    gw.innerHTML = '';
   }}
 }}
 
@@ -1288,7 +2306,8 @@ function tsAtClientX(clientX) {{
   const frac = Math.max(0, Math.min(1, (clientX - rect.left - padL) / cw));
   const pts = visibleSeries();
   if (!pts.length) return viewStart;
-  const t0 = pts[0][0], t1 = Math.max(t0 + 1, pts[pts.length - 1][0]);
+  const t0 = Number.isFinite(viewStart) ? Math.min(viewStart, pts[0][0]) : pts[0][0];
+  const t1 = Math.max(t0 + 1, Number.isFinite(viewEnd) ? Math.max(viewEnd, pts[pts.length - 1][0]) : pts[pts.length - 1][0]);
   return Math.round(t0 + frac * (t1 - t0));
 }}
 
@@ -1331,14 +2350,34 @@ canvas.addEventListener('mousemove', e => {{
   }}
   const pts = visibleSeries();
   if (!pts.length) return;
+  const t0 = Number.isFinite(viewStart) ? Math.min(viewStart, pts[0][0]) : pts[0][0];
+  const t1 = Math.max(t0 + 1, Number.isFinite(viewEnd) ? Math.max(viewEnd, pts[pts.length - 1][0]) : pts[pts.length - 1][0]);
   const ts = tsAtClientX(e.clientX);
+  const visGaps = chartGapsFor(pts, t0, t1);
+  const hitGap = visGaps.find(g => ts >= g.start_ts && ts <= g.end_ts);
+  if (hitGap) {{
+    const st = gapStyle(hitGap.kind);
+    tip.style.display = 'block';
+    tip.style.left = Math.min(rect.width - 240, Math.max(10, e.clientX - rect.left + 12)) + 'px';
+    tip.style.top = '18px';
+    tip.innerHTML = `<div><b>${{st.full}} (${{fmtDur(hitGap.duration_secs)}})</b></div><div>${{fmtTime(hitGap.start_ts)}} &rarr; ${{fmtTime(hitGap.end_ts)}}</div><div>${{esc(hitGap.detail || 'No measurements recorded')}}</div>`;
+    return;
+  }}
   const p = nearestPoint(pts, ts);
   if (!p) return;
   tip.style.display = 'block';
   tip.style.left = Math.min(rect.width - 210, Math.max(10, e.clientX - rect.left + 12)) + 'px';
   tip.style.top = '18px';
   const temp = p[8] !== null ? `${{p[8].toFixed(0)}}°C` : 'n/a';
-  tip.innerHTML = `<div><b>${{fmtTime(p[0])}}</b></div><div>CPU ${{p[1].toFixed(1)}}% (pk ${{p[2].toFixed(0)}}%) &middot; RAM ${{p[3].toFixed(1)}}%</div><div>Swap ${{p[5].toFixed(0)}}% &middot; Temp ${{temp}} &middot; Load ${{p[7].toFixed(2)}}</div>`;
+  const sio = (p[10] || 0) + (p[11] || 0);
+  const swapTxt = sio > 0
+    ? `${{p[5].toFixed(0)}}% (${{((p[10] || 0) / 1024).toFixed(1)}} MB in / ${{((p[11] || 0) / 1024).toFixed(1)}} MB out)`
+    : (p[5] > 0 ? `${{p[5].toFixed(0)}}% (idle)` : '0%');
+  const psiTxt = (p[12] !== null && p[12] !== undefined)
+    ? ` &middot; PSI ${{p[12].toFixed(1)}}%/${{(p[14] || 0).toFixed(1)}}%`
+    : '';
+  const throtTxt = (p[16] || 0) > 0 ? ` &middot; ${{p[16]}} thr` : '';
+  tip.innerHTML = `<div><b>${{fmtTime(p[0])}}</b></div><div>CPU ${{p[1].toFixed(1)}}% (pk ${{p[2].toFixed(0)}}%) &middot; RAM ${{p[3].toFixed(1)}}%${{psiTxt}}</div><div>Swap used ${{swapTxt}} &middot; Temp ${{temp}}${{throtTxt}} &middot; Load ${{p[7].toFixed(2)}}</div>`;
 }});
 canvas.addEventListener('mouseleave', () => {{ tip.style.display = 'none'; }});
 window.addEventListener('resize', drawChart);
@@ -1346,6 +2385,15 @@ window.addEventListener('resize', drawChart);
 if (IS_LIVE) {{
   const lc = document.getElementById('liveControls');
   if (lc) lc.style.display = 'inline-flex';
+  const sel = document.getElementById('rangeSelect');
+  if (sel && D.range_spec) {{
+    for (const opt of sel.options) {{
+      if (opt.value === D.range_spec) {{
+        sel.value = D.range_spec;
+        break;
+      }}
+    }}
+  }}
 }}
 
 function loadRange(range) {{
@@ -1361,6 +2409,8 @@ function loadRange(range) {{
       renderHeaderAndKpis();
       renderEventList();
       renderProcEvents();
+      renderOffenders();
+      populateProcessHistorySelect();
       renderBootsAndGaps();
       drawChart();
     }})
@@ -1370,6 +2420,8 @@ function loadRange(range) {{
 renderHeaderAndKpis();
 renderEventList();
 renderProcEvents();
+renderOffenders();
+populateProcessHistorySelect();
 renderBootsAndGaps();
 drawChart();
 </script>
@@ -1474,5 +2526,48 @@ mod tests {
         let (_, html) = build_dashboard(&conn, &cfg, &today).unwrap().unwrap();
         assert!(html.contains("22.00"));
         assert!(html.contains("81.00"));
+        assert!(html.contains("${b.restarts} / ${b.failures}"));
+        assert!(!html.contains("b.daemon_restarts"));
+        assert!(html.contains("SYSTEM SUSPENDED"));
+        assert!(html.contains("hasGapBetween"));
+        assert!(html.contains("Boot span / Awake"));
+        assert!(html.contains("Recurring Offenders"));
+        assert!(html.contains("Suspected contributors:"));
+        assert!(html.contains("Mem PSI %"));
+        assert!(html.contains("Time-window coverage breakdown"));
+        assert!(html.contains("Swap Used (latest)"));
+        assert!(html.contains("Memory PSI (some avg10)"));
+        assert!(html.contains("Process Memory History"));
+        assert!(html.contains("Why this anomaly fired:"));
+        assert!(html.contains("Unknown missing"));
+        assert!(html.contains("System events (crashes)"));
+    }
+
+    #[test]
+    fn build_dashboard_stitches_pruned_daily_summary_with_recent_samples() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        let cfg = test_cfg();
+
+        let now = chrono::Utc::now().timestamp();
+        let old_day = (Local::now() - chrono::Duration::days(45))
+            .format("%Y-%m-%d")
+            .to_string();
+        conn.execute(
+            "INSERT INTO daily_summary(day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts)
+             VALUES (?1, 800, 10, 17.5, 65.0, 48.0, 62.0, 0.0, 1.8, 52.0, 64.0, 100, 50, 0, 0, 0, 0, 1000)",
+            params![old_day],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+             VALUES (?1, 41.0, 71.0, 2.0, 2.1, 67.0, 1000, 500)",
+            params![now],
+        )
+        .unwrap();
+
+        let (_, _, json) = build_payload_json(&conn, &cfg, "all").unwrap().unwrap();
+        assert!(json.contains("17.50"), "pruned daily_summary missing from all range: {json}");
+        assert!(json.contains("41.00"), "recent raw sample missing from all range: {json}");
     }
 }

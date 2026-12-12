@@ -6,11 +6,11 @@ A small Linux monitor that samples your machine into SQLite and emails you a rea
 
 ## What it does
 
-- **Every 10s:** samples CPU, RAM, swap, load, temperature, network counters and the top processes into `samples` / `top_procs`, and aggregates all active apps into `app_hourly`.
-- **Spikes & anomalies:** CPU/RAM/temp over threshold gets a snapshot of who was running (60s cooldown); rolling median + MAD baselines detect unusual app RAM spikes and system resource anomalies.
-- **Process lifecycle:** tracks `(boot_id, pid, start_ticks)` identity and logs `start`, `growth`, and `stop` events for resource-heavy apps, preserving script/project context for Node and Python.
-- **Boots, suspends & crashes:** records boot history, uptime, clean shutdowns, system suspends (monotonic vs boottime delta), daemon failures, and `system_crash` events (`boot_id` + `journalctl`).
-- **Daily & weekly intelligence emails:** daily summary, incident timeline ("What happened"), crashes, data usage, classified gaps, spikes, anomalies, and weekly week-over-week narrative explanations (`RAM usage increased ...`, `Temperature improved ...`).
+- **Every 10s:** samples CPU, RAM, swap (+ swap-in/swap-out I/O from `/proc/vmstat`), memory PSI (`/proc/pressure/memory`), CPU thermal throttling counters, load, temperature, network counters and the top processes (using Linux PSS from `smaps_rollup` when readable to avoid double-counting shared pages, falling back to RSS) into `samples` / `top_procs`, and aggregates all active apps into `app_hourly`.
+- **Spikes, anomalies & leak detection:** CPU/RAM/temp/PSI/active-swap/throttling over threshold gets a snapshot of who was running (60s cooldown); rolling median + MAD baselines detect unusual app RAM spikes and system resource anomalies; a monotonic memory leak detector flags processes growing steadily across 15+ minutes without releasing memory.
+- **Process lifecycle & fingerprinting:** tracks `(boot_id, pid, start_ticks)` identity and logs `start`, `growth`, `leak`, and `stop` events for resource-heavy apps, groups browser families (Firefox, WebKit, Chromium, etc.) plus `rust-analyzer`, preserves script/project context for Node/Python/Cargo, and highlights recurring offenders.
+- **Boots, suspends & crashes:** records boot history, boot span vs awake uptime, clean shutdowns, system suspends (monotonic vs boottime delta), daemon failures, and `system_crash` events (`boot_id` + `journalctl`).
+- **Daily & weekly intelligence emails:** sample coverage indicator, daily summary, structured Anomaly Investigation Timeline (`Before / During / Suspected contributors / After / Confidence`), crashes, data usage, classified gaps, spikes, anomalies, recurring offenders, and weekly week-over-week narrative explanations (`RAM usage increased ...`, `Temperature improved ...`).
 - **Interactive dashboard:** export a self-contained offline HTML dashboard (`pulse dashboard [24h|7d|30d|all|YYYY-MM-DD]`) or run the optional localhost-only UI (`pulse serve`).
 - **Monthly email:** per-day traffic and aggregate stats for each finished month (preserved via `daily_summary` even after raw samples prune).
 - **Baseline:** compares today with the average of up to 7 previous full days, including processes that are heavier than usual. It appears once there is at least one hour of samples on a previous day.
@@ -73,7 +73,7 @@ All settings are environment variables. The service reads `/etc/pulse/pulse.env`
 | `PROC_CPU_PCT` | `35` | CPU % threshold to track process lifecycle |
 | `PROC_GROWTH_MB` | `256` | minimum RSS jump (MB) for growth events |
 | `PROC_GROWTH_PCT` | `50` | minimum relative RSS jump (%) for growth events |
-| `DASHBOARD_ADDR` | `127.0.0.1:8080` | bind address for optional `pulse serve` |
+| `DASHBOARD_ADDR` | `127.0.0.1:8080` | loopback IP and port for optional `pulse serve` (`127.0.0.1:PORT` or `[::1]:PORT` only) |
 | `SMTP_HOST` | `smtp.gmail.com` | SMTP relay |
 | `SMTP_USER` | — | login and default sender/recipient |
 | `SMTP_PASS` | — | Gmail App Password |
@@ -91,7 +91,7 @@ For Gmail, enable 2-step verification and create an **App Password**. Use that a
 | `pulse weekly-report [YYYY-Www]` | print one week's intelligence HTML report |
 | `pulse monthly-report [YYYY-MM]` | print one month's HTML |
 | `pulse dashboard [RANGE]` | export standalone interactive HTML (`24h\|7d\|30d\|90d\|all\|YYYY-MM-DD`) |
-| `pulse serve [ADDR]` | optional localhost-only interactive web UI |
+| `pulse serve [ADDR]` | optional interactive web UI bound only to a loopback IP; no authentication, so it is local-machine access only |
 | `pulse status` | DB stats, boot state, queue depth, today's usage, SMTP readiness |
 | `pulse test-mail` | send a test email using the current env |
 
@@ -140,9 +140,9 @@ Skip the last line if you want to keep the database.
 ## Development
 
 ```bash
-cargo test                 # grouping unit tests
+cargo test
 cargo build --release
-cargo clippy --release     # style-only warnings are pre-existing
+cargo clippy --all-targets
 ```
 
 ## License

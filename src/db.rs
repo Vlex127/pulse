@@ -1,12 +1,12 @@
 use crate::group;
-use chrono::Local;
-use rusqlite::{params, Connection, ErrorCode, Result};
+use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, Result};
 use std::collections::HashMap;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS samples (
@@ -75,6 +75,43 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     Err(last_err.expect("init returned a lock error"))
+}
+
+/// Open the database for read-oriented CLI commands (`status`, `report`, `dashboard`).
+/// Tries read-write first (so pending migrations can run), and falls back to read-only
+/// when the file exists but isn't writable (e.g. non-root reading `/var/lib/pulse/pulse.db`).
+pub fn open_for_read(path: &Path) -> Result<Connection> {
+    match open(path) {
+        Ok(conn) => Ok(conn),
+        Err(err) if path.exists() => {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|_| err)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            Ok(conn)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Convert a local calendar date (`YYYY-MM-DD`) into inclusive Unix timestamp bounds `[start, end]`.
+pub fn local_day_bounds(day: &str) -> Option<(i64, i64)> {
+    let d = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    let start_dt = d.and_time(NaiveTime::MIN);
+    let end_dt = d.and_hms_opt(23, 59, 59)?;
+    let start = Local
+        .from_local_datetime(&start_dt)
+        .single()
+        .or_else(|| Local.from_local_datetime(&start_dt).earliest())?
+        .timestamp();
+    let end = Local
+        .from_local_datetime(&end_dt)
+        .single()
+        .or_else(|| Local.from_local_datetime(&end_dt).latest())?
+        .timestamp();
+    Some((start, end))
 }
 
 fn init(conn: &Connection) -> Result<()> {
@@ -224,7 +261,67 @@ fn migrate(conn: &Connection) -> Result<()> {
         )?;
         txn.commit()?;
     }
+    if ver < 4 {
+        let txn = conn.unchecked_transaction()?;
+        if !has_column(&txn, "samples", "swap_in_kb")? {
+            txn.execute_batch(
+                "ALTER TABLE samples ADD COLUMN swap_in_kb INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !has_column(&txn, "samples", "swap_out_kb")? {
+            txn.execute_batch(
+                "ALTER TABLE samples ADD COLUMN swap_out_kb INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !has_column(&txn, "daily_summary", "swap_in_kb")? {
+            txn.execute_batch(
+                "ALTER TABLE daily_summary ADD COLUMN swap_in_kb INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !has_column(&txn, "daily_summary", "swap_out_kb")? {
+            txn.execute_batch(
+                "ALTER TABLE daily_summary ADD COLUMN swap_out_kb INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        txn.execute_batch("PRAGMA user_version = 4;")?;
+        txn.commit()?;
+    }
+    if ver < 5 {
+        let txn = conn.unchecked_transaction()?;
+        if !has_column(&txn, "samples", "mem_psi_some")? {
+            txn.execute_batch("ALTER TABLE samples ADD COLUMN mem_psi_some REAL;")?;
+        }
+        if !has_column(&txn, "samples", "mem_psi_full")? {
+            txn.execute_batch("ALTER TABLE samples ADD COLUMN mem_psi_full REAL;")?;
+        }
+        if !has_column(&txn, "samples", "throttle_events")? {
+            txn.execute_batch(
+                "ALTER TABLE samples ADD COLUMN throttle_events INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !has_column(&txn, "daily_summary", "mem_psi_peak")? {
+            txn.execute_batch("ALTER TABLE daily_summary ADD COLUMN mem_psi_peak REAL;")?;
+        }
+        if !has_column(&txn, "daily_summary", "throttle_events")? {
+            txn.execute_batch(
+                "ALTER TABLE daily_summary ADD COLUMN throttle_events INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        txn.execute_batch("PRAGMA user_version = 5;")?;
+        txn.commit()?;
+    }
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_locked(e: &rusqlite::Error) -> bool {
@@ -406,6 +503,10 @@ pub struct DailySummaryRow {
     pub spikes: i64,
     pub anomalies: i64,
     pub suspends: i64,
+    pub swap_in_kb: i64,
+    pub swap_out_kb: i64,
+    pub mem_psi_peak: Option<f64>,
+    pub throttle_events: i64,
 }
 
 pub type AppDayRow = (String, f64, i64, i64);
@@ -416,12 +517,15 @@ pub fn compute_day_summary(
     day: &str,
     sample_secs: u64,
 ) -> Result<Option<(DailySummaryRow, Vec<AppDayRow>)>> {
+    let Some((start_ts, end_ts)) = local_day_bounds(day) else {
+        return Ok(None);
+    };
     let stats: (i64, f64, f64, f64, f64, f64, f64, Option<f64>, Option<f64>) = conn.query_row(
         "SELECT COUNT(*), COALESCE(AVG(cpu),0), COALESCE(MAX(cpu),0),
                 COALESCE(AVG(mem_pct),0), COALESCE(MAX(mem_pct),0), COALESCE(MAX(swap_pct),0),
                 COALESCE(MAX(load1),0), AVG(temp), MAX(temp)
-         FROM samples WHERE date(ts,'unixepoch','localtime')=?1",
-        params![day],
+         FROM samples WHERE ts >= ?1 AND ts <= ?2",
+        params![start_ts, end_ts],
         |r| {
             Ok((
                 r.get(0)?,
@@ -448,9 +552,9 @@ pub fn compute_day_summary(
                    SELECT net_rx AS rx, net_tx AS tx,
                           LAG(net_rx) OVER (ORDER BY ts) AS prx,
                           LAG(net_tx) OVER (ORDER BY ts) AS ptx
-                   FROM samples WHERE date(ts,'unixepoch','localtime')=?1
+                   FROM samples WHERE ts >= ?1 AND ts <= ?2
                  ) WHERE prx IS NOT NULL",
-                params![day],
+                params![start_ts, end_ts],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or((0, 0));
@@ -460,36 +564,46 @@ pub fn compute_day_summary(
 
     let crashes: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM events WHERE date(ts,'unixepoch','localtime')=?1
+            "SELECT COUNT(*) FROM events WHERE ts >= ?1 AND ts <= ?2
              AND kind IN ('system_crash','daemon_crash')",
-            params![day],
+            params![start_ts, end_ts],
             |r| r.get(0),
         )
         .unwrap_or(0);
     let spikes: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM spikes WHERE date(ts,'unixepoch','localtime')=?1",
-            params![day],
+            "SELECT COUNT(*) FROM spikes WHERE ts >= ?1 AND ts <= ?2",
+            params![start_ts, end_ts],
             |r| r.get(0),
         )
         .unwrap_or(0);
     let anomalies: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM anomalies WHERE date(ts,'unixepoch','localtime')=?1",
-            params![day],
+            "SELECT COUNT(*) FROM anomalies WHERE ts >= ?1 AND ts <= ?2",
+            params![start_ts, end_ts],
             |r| r.get(0),
         )
         .unwrap_or(0);
     let suspends: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM monitoring_gaps WHERE date(end_ts,'unixepoch','localtime')=?1
+            "SELECT COUNT(*) FROM monitoring_gaps WHERE end_ts >= ?1 AND end_ts <= ?2
              AND kind='suspend'",
-            params![day],
+            params![start_ts, end_ts],
             |r| r.get(0),
         )
         .unwrap_or(0);
 
-    let apps = compute_day_apps(conn, day, stats.0)?;
+    let (swap_in_kb, swap_out_kb, mem_psi_peak, throttle_events): (i64, i64, Option<f64>, i64) =
+        conn.query_row(
+            "SELECT COALESCE(SUM(swap_in_kb),0), COALESCE(SUM(swap_out_kb),0),
+                    MAX(mem_psi_some), COALESCE(SUM(throttle_events),0)
+             FROM samples WHERE ts >= ?1 AND ts <= ?2",
+            params![start_ts, end_ts],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or((0, 0, None, 0));
+
+    let apps = compute_day_apps(conn, start_ts, end_ts, stats.0)?;
     Ok(Some((
         DailySummaryRow {
             day: day.to_string(),
@@ -509,6 +623,10 @@ pub fn compute_day_summary(
             spikes,
             anomalies,
             suspends,
+            swap_in_kb,
+            swap_out_kb,
+            mem_psi_peak,
+            throttle_events,
         },
         apps,
     )))
@@ -516,7 +634,8 @@ pub fn compute_day_summary(
 
 fn compute_day_apps(
     conn: &Connection,
-    day: &str,
+    start_ts: i64,
+    end_ts: i64,
     day_samples: i64,
 ) -> Result<Vec<(String, f64, i64, i64)>> {
     let mut map: HashMap<String, (f64, i64, i64)> = HashMap::new();
@@ -527,10 +646,10 @@ fn compute_day_apps(
         let mut st = conn.prepare(
             "SELECT name, SUM(cpu_sum), MAX(rss_max_kb), SUM(rss_sum_kb) * 1.0 / MAX(SUM(samples), 1)
              FROM app_hourly
-             WHERE date(hour_ts,'unixepoch','localtime')=?1
+             WHERE hour_ts >= ?1 AND hour_ts <= ?2
              GROUP BY name",
         )?;
-        let rows = st.query_map(params![day], |r| {
+        let rows = st.query_map(params![start_ts, end_ts], |r| {
             Ok((
                 group::canonical(&r.get::<_, String>(0)?),
                 r.get::<_, f64>(1)?,
@@ -552,10 +671,10 @@ fn compute_day_apps(
         let mut st = conn.prepare(
             "SELECT name, SUM(cpu), MAX(rss_kb), AVG(rss_kb)
              FROM top_procs
-             WHERE date(ts,'unixepoch','localtime')=?1
+             WHERE ts >= ?1 AND ts <= ?2
              GROUP BY name",
         )?;
-        let rows = st.query_map(params![day], |r| {
+        let rows = st.query_map(params![start_ts, end_ts], |r| {
             Ok((
                 group::canonical(&r.get::<_, String>(0)?),
                 r.get::<_, f64>(1)?,
@@ -610,8 +729,9 @@ pub fn ensure_daily_summaries(conn: &Connection, sample_secs: u64) -> Result<usi
         txn.execute(
             "INSERT INTO daily_summary(
                day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,
-               temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+               temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+               swap_in_kb,swap_out_kb,mem_psi_peak,throttle_events,updated_ts
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
              ON CONFLICT(day) DO UPDATE SET
                samples=excluded.samples, sample_secs=excluded.sample_secs,
                cpu_avg=excluded.cpu_avg, cpu_peak=excluded.cpu_peak,
@@ -621,6 +741,8 @@ pub fn ensure_daily_summaries(conn: &Connection, sample_secs: u64) -> Result<usi
                rx_bytes=excluded.rx_bytes, tx_bytes=excluded.tx_bytes,
                crashes=excluded.crashes, spikes=excluded.spikes,
                anomalies=excluded.anomalies, suspends=excluded.suspends,
+               swap_in_kb=excluded.swap_in_kb, swap_out_kb=excluded.swap_out_kb,
+               mem_psi_peak=excluded.mem_psi_peak, throttle_events=excluded.throttle_events,
                updated_ts=excluded.updated_ts",
             params![
                 sum.day,
@@ -640,6 +762,10 @@ pub fn ensure_daily_summaries(conn: &Connection, sample_secs: u64) -> Result<usi
                 sum.spikes,
                 sum.anomalies,
                 sum.suspends,
+                sum.swap_in_kb,
+                sum.swap_out_kb,
+                sum.mem_psi_peak,
+                sum.throttle_events,
                 now
             ],
         )?;
@@ -844,5 +970,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(peak_kb, 2_100_000);
+    }
+
+    #[test]
+    fn migrates_v3_to_v4_adding_swap_io_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daily_summary (
+              day TEXT PRIMARY KEY, samples INTEGER NOT NULL, sample_secs INTEGER NOT NULL,
+              cpu_avg REAL NOT NULL, cpu_peak REAL NOT NULL, mem_avg REAL NOT NULL,
+              mem_peak REAL NOT NULL, swap_peak REAL NOT NULL, load_peak REAL NOT NULL,
+              temp_avg REAL, temp_peak REAL, rx_bytes INTEGER NOT NULL, tx_bytes INTEGER NOT NULL,
+              crashes INTEGER NOT NULL, spikes INTEGER NOT NULL, anomalies INTEGER NOT NULL,
+              suspends INTEGER NOT NULL DEFAULT 0, updated_ts INTEGER NOT NULL
+            );
+            INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+            VALUES (1700000000, 10.0, 50.0, 100.0, 1.0, 55.0, 100, 50);
+            PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let (sin, sout, psi, throt): (i64, i64, Option<f64>, i64) = conn
+            .query_row(
+                "SELECT swap_in_kb, swap_out_kb, mem_psi_some, throttle_events FROM samples WHERE ts=1700000000",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((sin, sout, psi, throt), (0, 0, None, 0));
     }
 }

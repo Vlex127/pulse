@@ -42,31 +42,52 @@ fn kv(h: &mut String, k: &str, v: &str) {
     style::kv(h, k, v);
 }
 
-fn rows3(conn: &Connection, sql: &str, day: &str) -> rusqlite::Result<Vec<(i64, String, String)>> {
+fn rows3_range(
+    conn: &Connection,
+    sql: &str,
+    start_ts: i64,
+    end_ts: i64,
+) -> rusqlite::Result<Vec<(i64, String, String)>> {
     let mut st = conn.prepare(sql)?;
     let v = st
-        .query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![start_ts, end_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
 }
 
-fn proc_rows(conn: &Connection, sql: &str, day: &str) -> rusqlite::Result<Vec<(String, f64, i64)>> {
+fn proc_rows_range(
+    conn: &Connection,
+    sql: &str,
+    start_ts: i64,
+    end_ts: i64,
+) -> rusqlite::Result<Vec<(String, f64, i64)>> {
     let mut st = conn.prepare(sql)?;
     let v = st
-        .query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![start_ts, end_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+fn proc_rows(conn: &Connection, sql: &str, key: &str) -> rusqlite::Result<Vec<(String, f64, i64)>> {
+    let mut st = conn.prepare(sql)?;
+    let v = st
+        .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
 }
 
 /// Build (subject, html) for one local calendar day. None if there are no samples.
 pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let Some((start_ts, end_ts)) = db::local_day_bounds(day) else {
+        return Ok(None);
+    };
     let samples: Vec<S> = {
         let mut st = conn.prepare(
             "SELECT ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx FROM samples
-             WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts",
+             WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts",
         )?;
         let v = st
-            .query_map(params![day], |r| {
+            .query_map(params![start_ts, end_ts], |r| {
                 Ok(S {
                     ts: r.get(0)?,
                     cpu: r.get(1)?,
@@ -139,23 +160,25 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
         (stored_rx, stored_tx)
     };
 
-    let events = rows3(
+    let events = rows3_range(
         conn,
-        "SELECT ts,kind,detail FROM events WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts",
-        day,
+        "SELECT ts,kind,detail FROM events WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts",
+        start_ts,
+        end_ts,
     )?;
-    let spikes = rows3(
+    let spikes = rows3_range(
         conn,
-        "SELECT ts,reason,detail FROM spikes WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts LIMIT 25",
-        day,
+        "SELECT ts,reason,detail FROM spikes WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts LIMIT 25",
+        start_ts,
+        end_ts,
     )?;
     let recorded_gaps: Vec<(i64, i64, i64, String, String)> = {
         let mut st = conn.prepare(
             "SELECT start_ts,end_ts,duration_secs,kind,detail FROM monitoring_gaps
-             WHERE date(end_ts,'unixepoch','localtime')=?1 ORDER BY end_ts LIMIT 20",
+             WHERE end_ts >= ?1 AND end_ts <= ?2 ORDER BY end_ts LIMIT 20",
         )?;
         let v = st
-            .query_map(params![day], |r| {
+            .query_map(params![start_ts, end_ts], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -164,40 +187,42 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
     let proc_events: Vec<(i64, String, String, String)> = {
         let mut st = conn.prepare(
             "SELECT ts,kind,identity,detail FROM proc_events
-             WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts DESC LIMIT 20",
+             WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts DESC LIMIT 20",
         )?;
         let v = st
-            .query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map(params![start_ts, end_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
     let anomalies: Vec<(i64, String, String, String)> = {
         let mut st = conn.prepare(
             "SELECT ts,scope,subject,detail FROM anomalies
-             WHERE date(ts,'unixepoch','localtime')=?1 ORDER BY ts LIMIT 25",
+             WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts LIMIT 25",
         )?;
         let v = st
-            .query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map(params![start_ts, end_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
-    let mut all_cpu = group::merge(proc_rows(
+    let mut all_cpu = group::merge(proc_rows_range(
         conn,
         "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
-         WHERE date(ts,'unixepoch','localtime')=?1 GROUP BY name ORDER BY SUM(cpu) DESC LIMIT 80",
-        day,
+         WHERE ts >= ?1 AND ts <= ?2 GROUP BY name ORDER BY SUM(cpu) DESC LIMIT 80",
+        start_ts,
+        end_ts,
     )?);
     all_cpu.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Cmp::Equal));
     let today_procs: Vec<(String, f64)> = all_cpu.iter().map(|(nm, c, _)| (nm.clone(), c / n)).collect();
     let by_cpu: Vec<(String, f64, i64)> = all_cpu.into_iter().take(8).collect();
 
-    let mut by_mem = group::merge(proc_rows(
+    let mut by_mem = group::merge(proc_rows_range(
         conn,
         "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
-         WHERE date(ts,'unixepoch','localtime')=?1 GROUP BY name ORDER BY MAX(rss_kb) DESC LIMIT 80",
-        day,
+         WHERE ts >= ?1 AND ts <= ?2 GROUP BY name ORDER BY MAX(rss_kb) DESC LIMIT 80",
+        start_ts,
+        end_ts,
     )?);
-    by_mem.sort_by(|a, b| b.2.cmp(&a.2));
+    by_mem.sort_by_key(|a| std::cmp::Reverse(a.2));
     by_mem.truncate(5);
 
     let min_samples = (3600 / cfg.sample_secs.max(1)) as i64;
@@ -250,18 +275,122 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
         );
     }
 
+    type DayExtraStats = (i64, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, i64);
+    let (swap_in_kb, swap_out_kb, psi_some_avg, psi_some_peak, psi_full_avg, psi_full_peak, throttle_events): DayExtraStats = conn
+        .query_row(
+            "SELECT COALESCE(SUM(swap_in_kb),0), COALESCE(SUM(swap_out_kb),0),
+                    AVG(mem_psi_some), MAX(mem_psi_some),
+                    AVG(mem_psi_full), MAX(mem_psi_full),
+                    COALESCE(SUM(throttle_events),0)
+             FROM samples WHERE ts >= ?1 AND ts <= ?2",
+            params![start_ts, end_ts],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap_or((0, 0, None, None, None, None, 0));
+
+    let mem_info = sys::read_mem();
+    let now_ts = chrono::Utc::now().timestamp();
+    let win_end = if now_ts >= start_ts && now_ts < end_ts {
+        now_ts
+    } else {
+        end_ts
+    };
+    let expected_secs = (win_end - start_ts + 1).max(cfg.sample_secs as i64);
+    let monitored_secs = (samples.len() as i64 * cfg.sample_secs as i64).min(expected_secs);
+    let (mut susp_secs, mut shut_secs, mut fail_secs) = (0i64, 0i64, 0i64);
+    for (ga, gb, _dur, kind, _det) in &recorded_gaps {
+        let clamped = ((*gb).min(win_end) - (*ga).max(start_ts)).max(0);
+        match kind.as_str() {
+            "suspend" => susp_secs += clamped,
+            "clean_shutdown" => shut_secs += clamped,
+            "system_crash" | "daemon_failure" | "daemon_stopped" | "stall" => fail_secs += clamped,
+            _ => {}
+        }
+    }
+    let known_gap = (susp_secs + shut_secs + fail_secs).min(expected_secs - monitored_secs);
+    let unknown_secs = (expected_secs - monitored_secs - known_gap).max(0);
+    let coverage_pct = (monitored_secs as f64 / expected_secs as f64 * 100.0).clamp(0.0, 100.0);
+    let mut cov_parts = vec![format!("{:.1}h monitored", monitored_secs as f64 / 3600.0)];
+    if susp_secs >= 60 {
+        cov_parts.push(format!("{:.1}h suspended", susp_secs as f64 / 3600.0));
+    }
+    if shut_secs >= 60 {
+        cov_parts.push(format!("{:.1}h shutdown", shut_secs as f64 / 3600.0));
+    }
+    if fail_secs >= 60 {
+        cov_parts.push(format!("{}m collector gap", (fail_secs / 60).max(1)));
+    }
+    if unknown_secs >= 120 {
+        cov_parts.push(format!("{:.1}h unknown", unknown_secs as f64 / 3600.0));
+    }
+
     h3(&mut h, "Summary");
     style::table_open(&mut h);
+    kv(
+        &mut h,
+        "Sample coverage",
+        &format!("{coverage_pct:.0}% ({})", cov_parts.join(" · ")),
+    );
     kv(&mut h, "CPU avg / peak", &format!("{:.1}% / {:.0}%", cpu_avg, cpu_max));
     kv(&mut h, "RAM avg / peak", &format!("{:.1}% / {:.0}%", mem_sum / n, mem_max));
-    kv(&mut h, "Swap peak", &format!("{swap_max:.0}%"));
+    let cap_str = if mem_info.swap_total_kb > 0 {
+        format!(" of {:.1} GB configured", mem_info.swap_total_kb as f64 / 1_048_576.0)
+    } else {
+        String::new()
+    };
+    let swap_last = samples.last().map(|s| s.swap).unwrap_or(0.0);
+    let swap_line = if swap_in_kb + swap_out_kb > 0 {
+        format!(
+            "Used {swap_last:.0}% latest / {swap_max:.0}% peak{cap_str} · Active I/O: {:.1} MB in / {:.1} MB out",
+            swap_in_kb as f64 / 1024.0,
+            swap_out_kb as f64 / 1024.0
+        )
+    } else if swap_max > 0.0 {
+        format!("Used {swap_last:.0}% latest / {swap_max:.0}% peak{cap_str} · Active I/O: Idle (0 MB)")
+    } else {
+        format!("Used 0%{cap_str} · Active I/O: Idle")
+    };
+    kv(&mut h, "Swap utilization & I/O", &swap_line);
+    if let (Some(sa), Some(sp)) = (psi_some_avg, psi_some_peak) {
+        let full_str = match (psi_full_avg, psi_full_peak) {
+            (Some(fa), Some(fp)) => format!(" · full {fa:.2}% avg / {fp:.1}% peak"),
+            _ => String::new(),
+        };
+        kv(
+            &mut h,
+            "Memory PSI (% stalled, avg10)",
+            &format!("some {sa:.2}% avg / {sp:.1}% peak{full_str}"),
+        );
+    }
     kv(&mut h, "Load (1 min) peak", &format!("{load_max:.2}"));
     if temp_n > 0 {
+        let throt_note = if throttle_events > 0 {
+            format!(" · {throttle_events} throttle event(s)")
+        } else {
+            String::new()
+        };
         kv(
             &mut h,
             "Temp avg / peak",
-            &format!("{:.0}°C / {:.0}°C at {}", temp_sum / temp_n as f64, temp_max, clock(temp_ts)),
+            &format!(
+                "{:.0}°C / {:.0}°C at {}{throt_note}",
+                temp_sum / temp_n as f64,
+                temp_max,
+                clock(temp_ts)
+            ),
         );
+    } else if throttle_events > 0 {
+        kv(&mut h, "Thermal throttling", &format!("{throttle_events} event(s)"));
     }
     style::table_close(&mut h);
 
@@ -284,7 +413,7 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
             h3(&mut h, "Today vs your usual");
             style::note(
                 &mut h,
-                "Not enough history yet, needs one full previous day.",
+                "Not enough history yet, needs at least one hour of samples on a previous day.",
                 style::MUTED,
             );
         }
@@ -386,18 +515,40 @@ pub fn build_day(conn: &Connection, cfg: &Config, day: &str) -> rusqlite::Result
         style::table_close(&mut h);
     }
 
-    let incidents = build_incident_notes(&samples, &spikes, &anomalies, &proc_events);
-    if !incidents.is_empty() {
-        h3(&mut h, "What happened");
-        let _ = write!(
-            h,
-            "<ul style=\"margin:0;padding-left:18px;font-size:13px;color:{};line-height:1.5\">",
-            style::INK
-        );
-        for line in &incidents {
-            let _ = write!(h, "<li style=\"padding:2px 0\">{}</li>", esc(line));
+    let investigations = build_investigations(
+        &samples,
+        &spikes,
+        &anomalies,
+        &proc_events,
+        cfg.sample_secs,
+    );
+    if !investigations.is_empty() {
+        h3(&mut h, "Anomaly investigation timeline");
+        for inv in &investigations {
+            let _ = write!(
+                h,
+                "<div style=\"background:{};border:1px solid {};border-radius:10px;padding:12px;margin:0 0 10px\">\
+                 <div style=\"font-size:13px;font-weight:600;color:{};margin-bottom:6px\">{} &mdash; {}</div>\
+                 <ul style=\"margin:0;padding-left:18px;font-size:12px;color:{};line-height:1.55\">\
+                   <li><b>Before:</b> {}</li>\
+                   <li><b>During:</b> {}</li>\
+                   <li><b>Suspected contributors:</b> {}</li>\
+                   <li><b>After:</b> {}</li>\
+                   <li><b>Confidence:</b> {}</li>\
+                 </ul></div>",
+                style::SURFACE,
+                style::LINE,
+                style::INK,
+                clock(inv.ts),
+                esc(&inv.headline),
+                style::MUTED,
+                esc(&inv.before),
+                esc(&inv.during),
+                esc(&inv.contributors),
+                esc(&inv.after),
+                esc(&inv.confidence),
+            );
         }
-        h.push_str("</ul>");
     }
 
     h3(&mut h, "Who used your CPU · 100% = one core");
@@ -472,7 +623,7 @@ pub fn build_month(
     month: &str,
 ) -> rusqlite::Result<Option<(String, String)>> {
     let _ = db::ensure_daily_summaries(conn, cfg.sample_secs);
-    let days: Vec<(String, i64, i64)> = {
+    let mut days: Vec<(String, i64, i64)> = {
         let mut st = conn.prepare(
             "SELECT day,rx,tx FROM net_daily WHERE substr(day,1,7)=?1 ORDER BY day",
         )?;
@@ -481,69 +632,173 @@ pub fn build_month(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
-    let (mut samples, mut cpu_avg, mut cpu_peak, mut mem_peak, mut load_peak, mut temp_peak): (
-        i64,
-        f64,
-        f64,
-        f64,
-        f64,
-        Option<f64>,
-    ) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(AVG(cpu),0), COALESCE(MAX(cpu),0),
-                COALESCE(MAX(mem_pct),0), COALESCE(MAX(load1),0), MAX(temp)
-         FROM samples WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1",
-        params![month],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        },
-    )?;
 
-    let mut used_summary = false;
-    if samples == 0 {
-        let (sum_samples, sum_cpu, sum_cpu_pk, sum_mem_pk, sum_load_pk, sum_temp_pk): (
-            i64,
-            f64,
-            f64,
-            f64,
-            f64,
-            Option<f64>,
-        ) = conn.query_row(
-            "SELECT COALESCE(SUM(samples),0),
-                    COALESCE(SUM(cpu_avg * samples) / NULLIF(SUM(samples), 0), 0),
-                    COALESCE(MAX(cpu_peak),0),
-                    COALESCE(MAX(mem_peak),0),
-                    COALESCE(MAX(load_peak),0),
-                    MAX(temp_peak)
-             FROM daily_summary WHERE substr(day,1,7)=?1",
-            params![month],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )?;
-        if sum_samples > 0 {
-            samples = sum_samples;
-            cpu_avg = sum_cpu;
-            cpu_peak = sum_cpu_pk;
-            mem_peak = sum_mem_pk;
-            load_peak = sum_load_pk;
-            temp_peak = sum_temp_pk;
-            used_summary = true;
+    let mut summary_days: Vec<db::DailySummaryRow> = {
+        let sql_v5 = "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                             load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+                             swap_in_kb,swap_out_kb,mem_psi_peak,throttle_events
+                      FROM daily_summary WHERE substr(day,1,7)=?1 ORDER BY day";
+        let sql_v4 = "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                             load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+                             swap_in_kb,swap_out_kb,NULL,0
+                      FROM daily_summary WHERE substr(day,1,7)=?1 ORDER BY day";
+        let sql_v3 = "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                             load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+                             0,0,NULL,0
+                      FROM daily_summary WHERE substr(day,1,7)=?1 ORDER BY day";
+        let mut st = conn
+            .prepare(sql_v5)
+            .or_else(|_| conn.prepare(sql_v4))
+            .or_else(|_| conn.prepare(sql_v3))?;
+        let v = st
+            .query_map(params![month], |r| {
+                Ok(db::DailySummaryRow {
+                    day: r.get(0)?,
+                    samples: r.get(1)?,
+                    sample_secs: r.get(2)?,
+                    cpu_avg: r.get(3)?,
+                    cpu_peak: r.get(4)?,
+                    mem_avg: r.get(5)?,
+                    mem_peak: r.get(6)?,
+                    swap_peak: r.get(7)?,
+                    load_peak: r.get(8)?,
+                    temp_avg: r.get(9)?,
+                    temp_peak: r.get(10)?,
+                    rx_bytes: r.get(11)?,
+                    tx_bytes: r.get(12)?,
+                    crashes: r.get(13)?,
+                    spikes: r.get(14)?,
+                    anomalies: r.get(15)?,
+                    suspends: r.get(16)?,
+                    swap_in_kb: r.get(17)?,
+                    swap_out_kb: r.get(18)?,
+                    mem_psi_peak: r.get(19)?,
+                    throttle_events: r.get(20)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
+
+    let mut app_map: HashMap<String, (f64, i64)> = HashMap::new();
+    for (name, cpu_weighted, rss_peak) in proc_rows(
+        conn,
+        "SELECT a.name, SUM(a.cpu_avg * d.samples), MAX(a.rss_peak_kb)
+         FROM app_daily a
+         JOIN daily_summary d ON a.day = d.day
+         WHERE substr(a.day,1,7)=?1
+         GROUP BY a.name",
+        month,
+    )? {
+        let e = app_map.entry(group::canonical(&name)).or_insert((0.0, 0));
+        e.0 += cpu_weighted;
+        e.1 = e.1.max(rss_peak);
+    }
+
+    // If the current month is requested and today isn't yet rolled up, merge live today.
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    if today.starts_with(month) && !summary_days.iter().any(|d| d.day == today) {
+        if let Some((live_day, live_apps)) = db::compute_day_summary(conn, &today, cfg.sample_secs)? {
+            for (name, cpu_avg, rss_peak, _rss_avg) in live_apps {
+                let e = app_map.entry(group::canonical(&name)).or_insert((0.0, 0));
+                e.0 += cpu_avg * live_day.samples as f64;
+                e.1 = e.1.max(rss_peak);
+            }
+            summary_days.push(live_day);
         }
     }
+
+    let (samples, cpu_avg, cpu_peak, mem_peak, load_peak, temp_peak, sum_crashes, sum_spikes, by_cpu) =
+        if !summary_days.is_empty() {
+            if days.is_empty() {
+                days = summary_days
+                    .iter()
+                    .map(|d| (d.day.clone(), d.rx_bytes, d.tx_bytes))
+                    .collect();
+            }
+            let mut total_samples = 0i64;
+            let mut cpu_w = 0.0f64;
+            let mut cpu_pk = 0.0f64;
+            let mut mem_pk = 0.0f64;
+            let mut load_pk = 0.0f64;
+            let mut temp_pk: Option<f64> = None;
+            let mut crashes_sum = 0i64;
+            let mut spikes_sum = 0i64;
+            for d in &summary_days {
+                total_samples += d.samples;
+                cpu_w += d.cpu_avg * d.samples as f64;
+                cpu_pk = cpu_pk.max(d.cpu_peak);
+                mem_pk = mem_pk.max(d.mem_peak);
+                load_pk = load_pk.max(d.load_peak);
+                if let Some(tp) = d.temp_peak {
+                    temp_pk = Some(temp_pk.map_or(tp, |cur| cur.max(tp)));
+                }
+                crashes_sum += d.crashes;
+                spikes_sum += d.spikes;
+            }
+            let mut apps: Vec<(String, f64, i64)> = app_map
+                .into_iter()
+                .map(|(n, (c, r))| (n, c, r))
+                .collect();
+            apps.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Cmp::Equal));
+            apps.truncate(8);
+            (
+                total_samples,
+                if total_samples > 0 { cpu_w / total_samples as f64 } else { 0.0 },
+                cpu_pk,
+                mem_pk,
+                load_pk,
+                temp_pk,
+                crashes_sum,
+                spikes_sum,
+                apps,
+            )
+        } else {
+            // Read-only fallback when daily_summary has not been materialized yet.
+            let (raw_samples, raw_cpu, raw_cpu_pk, raw_mem_pk, raw_load_pk, raw_temp_pk): (
+                i64,
+                f64,
+                f64,
+                f64,
+                f64,
+                Option<f64>,
+            ) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(AVG(cpu),0), COALESCE(MAX(cpu),0),
+                        COALESCE(MAX(mem_pct),0), COALESCE(MAX(load1),0), MAX(temp)
+                 FROM samples WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1",
+                params![month],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+            let mut merged = group::merge(proc_rows(
+                conn,
+                "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
+                 WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1
+                 GROUP BY name ORDER BY SUM(cpu) DESC LIMIT 80",
+                month,
+            )?);
+            merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Cmp::Equal));
+            merged.truncate(8);
+            (
+                raw_samples,
+                raw_cpu,
+                raw_cpu_pk,
+                raw_mem_pk,
+                raw_load_pk,
+                raw_temp_pk,
+                0,
+                0,
+                merged,
+            )
+        };
 
     if samples == 0 && days.is_empty() {
         return Ok(None);
@@ -555,7 +810,7 @@ pub fn build_month(
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let crashes: i64 = conn
+    let raw_crashes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE kind='system_crash'
              AND strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1",
@@ -563,32 +818,15 @@ pub fn build_month(
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let spikes: i64 = conn
+    let raw_spikes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM spikes WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1",
             params![month],
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let by_cpu = if used_summary {
-        proc_rows(
-            conn,
-            "SELECT a.name, SUM(a.cpu_avg * d.samples), MAX(a.rss_peak_kb)
-             FROM app_daily a
-             JOIN daily_summary d ON a.day = d.day
-             WHERE substr(a.day,1,7)=?1
-             GROUP BY a.name ORDER BY SUM(a.cpu_avg * d.samples) DESC LIMIT 8",
-            month,
-        )?
-    } else {
-        proc_rows(
-            conn,
-            "SELECT name,SUM(cpu),MAX(rss_kb) FROM top_procs
-             WHERE strftime('%Y-%m', ts, 'unixepoch', 'localtime')=?1
-             GROUP BY name ORDER BY SUM(cpu) DESC LIMIT 8",
-            month,
-        )?
-    };
+    let crashes = raw_crashes.max(sum_crashes);
+    let spikes = raw_spikes.max(sum_spikes);
 
     let down: i64 = days.iter().map(|d| d.1).sum();
     let up: i64 = days.iter().map(|d| d.2).sum();
@@ -680,14 +918,16 @@ pub fn enqueue_due_months(conn: &Connection, cfg: &Config) -> rusqlite::Result<u
     for m in months {
         if let Some((subject, body)) = build_month(conn, cfg, &m)? {
             let now = chrono::Utc::now().timestamp();
-            conn.execute(
+            let txn = conn.unchecked_transaction()?;
+            txn.execute(
                 "INSERT INTO outbox(day,subject,body,created_ts) VALUES (?1,?2,?3,?4)",
                 params![m, subject, body, now],
             )?;
-            conn.execute(
+            txn.execute(
                 "INSERT OR IGNORE INTO monthly_reports(month,created_ts) VALUES (?1,?2)",
                 params![m, now],
             )?;
+            txn.commit()?;
             n += 1;
         }
     }
@@ -741,11 +981,22 @@ fn load_week_agg(
     let today = Local::now().format("%Y-%m-%d").to_string();
 
     let mut days: Vec<db::DailySummaryRow> = {
-        let mut st = conn.prepare(
-            "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
-                    load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends
-             FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day",
-        )?;
+        let sql_v5 = "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                             load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+                             swap_in_kb,swap_out_kb,mem_psi_peak,throttle_events
+                      FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day";
+        let sql_v4 = "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                             load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+                             swap_in_kb,swap_out_kb,NULL,0
+                      FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day";
+        let sql_v3 = "SELECT day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,
+                             load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,
+                             0,0,NULL,0
+                      FROM daily_summary WHERE day >= ?1 AND day <= ?2 ORDER BY day";
+        let mut st = conn
+            .prepare(sql_v5)
+            .or_else(|_| conn.prepare(sql_v4))
+            .or_else(|_| conn.prepare(sql_v3))?;
         let v = st
             .query_map(params![start_s, end_s], |r| {
                 Ok(db::DailySummaryRow {
@@ -766,6 +1017,10 @@ fn load_week_agg(
                     spikes: r.get(14)?,
                     anomalies: r.get(15)?,
                     suspends: r.get(16)?,
+                    swap_in_kb: r.get(17)?,
+                    swap_out_kb: r.get(18)?,
+                    mem_psi_peak: r.get(19)?,
+                    throttle_events: r.get(20)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1076,7 +1331,7 @@ pub fn build_week(
     if let Some(p) = &prev {
         h3(&mut h, "This week vs last week");
         style::table_open(&mut h);
-        style::delta_head(&mut h);
+        style::delta_head_labels(&mut h, "this week", "last week");
         style::delta_row(&mut h, "CPU avg", cur.cpu_avg, p.cpu_avg, "%", 3.0);
         style::delta_row(&mut h, "RAM avg", cur.mem_avg, p.mem_avg, "%", 3.0);
         style::delta_row(&mut h, "RAM peak", cur.mem_peak, p.mem_peak, "%", 5.0);
@@ -1137,14 +1392,25 @@ pub fn build_week(
 
     let start_s = mon.format("%Y-%m-%d").to_string();
     let end_s = sun.format("%Y-%m-%d").to_string();
-    let mut anom_st = conn.prepare(
-        "SELECT ts, subject, detail FROM anomalies
-         WHERE date(ts,'unixepoch','localtime') >= ?1 AND date(ts,'unixepoch','localtime') <= ?2
-         ORDER BY ts LIMIT 12",
-    )?;
-    let anom_rows: Vec<(i64, String, String)> = anom_st
-        .query_map(params![start_s, end_s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let anom_rows: Vec<(i64, String, String)> = match (
+        db::local_day_bounds(&start_s),
+        db::local_day_bounds(&end_s),
+    ) {
+        (Some((w_start, _)), Some((_, w_end))) => {
+            let mut anom_st = conn.prepare(
+                "SELECT ts, subject, detail FROM anomalies
+                 WHERE ts >= ?1 AND ts <= ?2
+                 ORDER BY ts LIMIT 12",
+            )?;
+            let rows = anom_st
+                .query_map(params![w_start, w_end], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+        _ => Vec::new(),
+    };
     if !anom_rows.is_empty() {
         h3(&mut h, &format!("Anomalies ({})", anom_rows.len()));
         style::table_open(&mut h);
@@ -1155,6 +1421,50 @@ pub fn build_week(
             kv(&mut h, &format!("{day_clk} · {subj}"), det);
         }
         style::table_close(&mut h);
+    }
+
+    // Recurring offenders (process fingerprinting across growth/leak events)
+    if let (Some((w_start, _)), Some((_, w_end))) = (
+        db::local_day_bounds(&start_s),
+        db::local_day_bounds(&end_s),
+    ) {
+        if let Ok(mut fp_st) = conn.prepare(
+            "SELECT identity,
+                    SUM(CASE WHEN kind='leak' THEN 1 ELSE 0 END) AS leaks,
+                    SUM(CASE WHEN kind='growth' THEN 1 ELSE 0 END) AS growths,
+                    MAX(rss_kb)
+             FROM proc_events
+             WHERE ts >= ?1 AND ts <= ?2 AND kind IN ('growth','leak')
+             GROUP BY identity
+             ORDER BY leaks DESC, growths DESC, MAX(rss_kb) DESC
+             LIMIT 6",
+        ) {
+            if let Ok(rows) = fp_st.query_map(params![w_start, w_end], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                let offenders: Vec<(String, i64, i64, i64)> = rows.flatten().collect();
+                if !offenders.is_empty() {
+                    h3(&mut h, "Recurring offenders · memory growth & leaks");
+                    style::table_open(&mut h);
+                    for (id, leaks, growths, peak_kb) in offenders {
+                        kv(
+                            &mut h,
+                            &id,
+                            &format!(
+                                "{leaks} leak(s), {growths} growth jump(s) · peak {} MB",
+                                peak_kb / 1024
+                            ),
+                        );
+                    }
+                    style::table_close(&mut h);
+                }
+            }
+        }
     }
 
     style::footer(&mut h);
@@ -1196,14 +1506,16 @@ pub fn enqueue_due_weeks(conn: &Connection, cfg: &Config) -> rusqlite::Result<us
         }
         if let Some((subject, body)) = build_week(conn, cfg, &w)? {
             let now = chrono::Utc::now().timestamp();
-            conn.execute(
+            let txn = conn.unchecked_transaction()?;
+            txn.execute(
                 "INSERT INTO outbox(day,subject,body,created_ts) VALUES (?1,?2,?3,?4)",
                 params![w, subject, body, now],
             )?;
-            conn.execute(
+            txn.execute(
                 "INSERT OR IGNORE INTO weekly_reports(week,created_ts) VALUES (?1,?2)",
                 params![w, now],
             )?;
+            txn.commit()?;
             queued += 1;
         }
     }
@@ -1296,14 +1608,16 @@ pub fn enqueue_due(conn: &Connection, cfg: &Config) -> rusqlite::Result<usize> {
     for day in days {
         if let Some((subject, body)) = build_day(conn, cfg, &day)? {
             let now = chrono::Utc::now().timestamp();
-            conn.execute(
+            let txn = conn.unchecked_transaction()?;
+            txn.execute(
                 "INSERT INTO outbox(day,subject,body,created_ts) VALUES (?1,?2,?3,?4)",
                 params![day, subject, body, now],
             )?;
-            conn.execute(
+            txn.execute(
                 "INSERT OR IGNORE INTO reports(day,created_ts) VALUES (?1,?2)",
                 params![day, now],
             )?;
+            txn.commit()?;
             n += 1;
         }
     }
@@ -1337,6 +1651,7 @@ pub fn run_reporter(cfg: Config, running: Arc<AtomicBool>) {
 
     let start = Instant::now();
     let mut next_enqueue = start;
+    let mut next_data_alert = start;
     let mut next_send = start;
     let mut next_prune = start + Duration::from_secs(3600);
     let mut backoff = 60u64;
@@ -1383,13 +1698,16 @@ pub fn run_reporter(cfg: Config, running: Arc<AtomicBool>) {
             next_prune = now + Duration::from_secs(86_400);
         }
 
-        match enqueue_data_alerts(&conn, &cfg) {
-            Ok(n) if n > 0 => {
-                eprintln!("[pulse] queued data alert");
-                next_send = now;
+        if now >= next_data_alert {
+            match enqueue_data_alerts(&conn, &cfg) {
+                Ok(n) if n > 0 => {
+                    eprintln!("[pulse] queued data alert");
+                    next_send = now;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[pulse] data alert check failed: {e:?}"),
             }
-            Ok(_) => {}
-            Err(e) => eprintln!("[pulse] data alert check failed: {e:?}"),
+            next_data_alert = now + Duration::from_secs(60);
         }
 
         if now >= next_send {
@@ -1417,12 +1735,23 @@ pub fn run_reporter(cfg: Config, running: Arc<AtomicBool>) {
     }
 }
 
-fn build_incident_notes(
+struct Investigation {
+    ts: i64,
+    headline: String,
+    before: String,
+    during: String,
+    contributors: String,
+    after: String,
+    confidence: String,
+}
+
+fn build_investigations(
     samples: &[S],
     spikes: &[(i64, String, String)],
     anomalies: &[(i64, String, String, String)],
     proc_events: &[(i64, String, String, String)],
-) -> Vec<String> {
+    sample_secs: u64,
+) -> Vec<Investigation> {
     let mut triggers: Vec<(i64, String, String)> = Vec::new();
     for (ts, reason, detail) in spikes {
         triggers.push((*ts, format!("{reason} spike detected"), detail.clone()));
@@ -1432,8 +1761,9 @@ fn build_incident_notes(
     }
     triggers.sort_by_key(|x| x.0);
 
-    let mut notes = Vec::new();
+    let mut out = Vec::new();
     let mut last_cluster_ts: Option<i64> = None;
+    let step = sample_secs.max(1) as f64;
 
     for (ts, headline, detail) in triggers {
         if last_cluster_ts.is_some_and(|prev| ts - prev < 600) {
@@ -1441,19 +1771,76 @@ fn build_incident_notes(
         }
         last_cluster_ts = Some(ts);
 
-        let mut parts = vec![format!("{} — {headline}", clock(ts))];
+        // Before: [-600s, -60s)
+        let pre: Vec<&S> = samples
+            .iter()
+            .filter(|s| s.ts >= ts - 600 && s.ts < ts - 60)
+            .collect();
+        // During: [-60s, +60s]
+        let during_pts: Vec<&S> = samples
+            .iter()
+            .filter(|s| (s.ts - ts).abs() <= 60)
+            .collect();
+        // After: (+60s, +600s]
+        let post: Vec<&S> = samples
+            .iter()
+            .filter(|s| s.ts > ts + 60 && s.ts <= ts + 600)
+            .collect();
 
-        // Correlated process lifecycle events within ±5 minutes
+        let pre_mem = if !pre.is_empty() {
+            Some(pre.iter().map(|s| s.mem).sum::<f64>() / pre.len() as f64)
+        } else {
+            None
+        };
+        let pre_cpu = if !pre.is_empty() {
+            Some(pre.iter().map(|s| s.cpu).sum::<f64>() / pre.len() as f64)
+        } else {
+            None
+        };
+        let pre_temp_v: Vec<f64> = pre.iter().filter_map(|s| s.temp).collect();
+        let pre_temp = if !pre_temp_v.is_empty() {
+            Some(pre_temp_v.iter().sum::<f64>() / pre_temp_v.len() as f64)
+        } else {
+            None
+        };
+
+        let before = match (pre_cpu, pre_mem) {
+            (Some(c), Some(m)) => {
+                let t_str = pre_temp.map(|t| format!(", {t:.0}°C")).unwrap_or_default();
+                format!("CPU {c:.0}% avg, RAM {m:.0}% avg{t_str} ({} samples)", pre.len())
+            }
+            _ => "No samples recorded in the 10 minutes before this event.".into(),
+        };
+
+        let dur_cpu_pk = during_pts.iter().map(|s| s.cpu).fold(0.0f64, f64::max);
+        let dur_mem_pk = during_pts.iter().map(|s| s.mem).fold(0.0f64, f64::max);
+        let dur_temp_pk = during_pts
+            .iter()
+            .filter_map(|s| s.temp)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let during = if !during_pts.is_empty() {
+            let t_str = if dur_temp_pk.is_finite() {
+                format!(", {dur_temp_pk:.0}°C peak")
+            } else {
+                String::new()
+            };
+            format!("CPU {dur_cpu_pk:.0}% peak, RAM {dur_mem_pk:.0}% peak{t_str}")
+        } else {
+            detail.clone()
+        };
+
+        // Suspected contributors: correlated proc_events + active apps in spike snapshot
+        let mut contrib: Vec<String> = Vec::new();
         for (pts, kind, identity, pdetail) in proc_events {
-            if (*pts - ts).abs() <= 300 && (kind == "growth" || kind == "start") {
-                parts.push(format!("{identity} {kind}: {pdetail}"));
-                if parts.len() >= 4 {
+            if (*pts - ts).abs() <= 300
+                && (kind == "leak" || kind == "growth" || kind == "start")
+            {
+                contrib.push(format!("{identity} ({kind}: {pdetail})"));
+                if contrib.len() >= 3 {
                     break;
                 }
             }
         }
-
-        // Active apps from spike snapshot (fmt_top format: "name X% / Y MB; ...")
         let mut active: Vec<String> = Vec::new();
         for chunk in detail.split(';') {
             let c = chunk.trim();
@@ -1473,49 +1860,56 @@ fn build_incident_notes(
             }
         }
         if detail.contains(" / ") && !active.is_empty() {
-            parts.push(format!("{} were active", active.join(", ")));
+            contrib.push(format!("active: {}", active.join(", ")));
         }
+        let contributors = if contrib.is_empty() {
+            "No specific process jump captured in window.".into()
+        } else {
+            contrib.join("; ")
+        };
 
-        // Temperature & memory trend around trigger
-        let pre_temp: Vec<f64> = samples
-            .iter()
-            .filter(|s| s.ts >= ts - 300 && s.ts < ts - 30)
-            .filter_map(|s| s.temp)
-            .collect();
-        let win_temp_max = samples
-            .iter()
-            .filter(|s| (s.ts - ts).abs() <= 180)
-            .filter_map(|s| s.temp)
-            .fold(f64::NEG_INFINITY, f64::max);
-        if !pre_temp.is_empty() && win_temp_max.is_finite() {
-            let pre_avg = pre_temp.iter().sum::<f64>() / pre_temp.len() as f64;
-            if win_temp_max - pre_avg >= 5.0 {
-                parts.push(format!(
-                    "temperature increased ({pre_avg:.0}°C to {win_temp_max:.0}°C)"
-                ));
+        let after = if !post.is_empty() {
+            let post_mem = post.iter().map(|s| s.mem).sum::<f64>() / post.len() as f64;
+            let post_cpu = post.iter().map(|s| s.cpu).sum::<f64>() / post.len() as f64;
+            let elevated = post_mem >= 75.0 || pre_mem.is_some_and(|pm| post_mem >= pm + 10.0);
+            if elevated {
+                format!(
+                    "Memory remained elevated at {post_mem:.0}% avg (CPU {post_cpu:.0}% avg)"
+                )
+            } else {
+                format!("Recovered to RAM {post_mem:.0}% avg, CPU {post_cpu:.0}% avg")
             }
-        }
+        } else {
+            "No samples recorded in the 10 minutes after this event.".into()
+        };
 
-        let post_mem: Vec<f64> = samples
-            .iter()
-            .filter(|s| s.ts > ts && s.ts <= ts + 600)
-            .map(|s| s.mem)
-            .collect();
-        if !post_mem.is_empty() {
-            let post_avg = post_mem.iter().sum::<f64>() / post_mem.len() as f64;
-            if post_avg >= 75.0 {
-                parts.push(format!(
-                    "memory pressure remained elevated afterward ({post_avg:.0}% avg)"
-                ));
-            }
-        }
+        // Confidence from sample coverage across the 20m (-10m..+10m) investigation window
+        let window_samples = pre.len() + during_pts.len() + post.len();
+        let expected = (1200.0 / step).max(1.0);
+        let cov = (window_samples as f64 / expected * 100.0).clamp(0.0, 100.0);
+        let level = if cov >= 70.0 && !pre.is_empty() && !post.is_empty() {
+            "High"
+        } else if cov >= 30.0 && (!pre.is_empty() || !post.is_empty()) {
+            "Medium"
+        } else {
+            "Low"
+        };
+        let confidence = format!("{level} ({cov:.0}% sample coverage across ±10m)");
 
-        notes.push(parts.join("; "));
-        if notes.len() >= 8 {
+        out.push(Investigation {
+            ts,
+            headline,
+            before,
+            during,
+            contributors,
+            after,
+            confidence,
+        });
+        if out.len() >= 8 {
             break;
         }
     }
-    notes
+    out
 }
 
 #[cfg(test)]
@@ -1523,7 +1917,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn incident_notes_correlate_spike_temp_and_post_memory() {
+    fn investigation_timeline_correlates_before_during_after_and_confidence() {
         let samples = vec![
             S { ts: 1000, cpu: 15.0, mem: 55.0, swap: 0.0, load: 1.0, temp: Some(58.0), rx: 0, tx: 0 },
             S { ts: 1180, cpu: 92.0, mem: 80.0, swap: 5.0, load: 4.0, temp: Some(79.0), rx: 0, tx: 0 },
@@ -1540,13 +1934,16 @@ mod tests {
             "Firefox".into(),
             "Memory grew 2000 MB -> 4500 MB (+2500 MB)".into(),
         )];
-        let notes = build_incident_notes(&samples, &spikes, &[], &proc_events);
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("CPU 92% spike detected"));
-        assert!(notes[0].contains("Firefox growth"));
-        assert!(notes[0].contains("opencode, Node, Firefox were active"));
-        assert!(notes[0].contains("temperature increased (58°C to 79°C)"));
-        assert!(notes[0].contains("memory pressure remained elevated afterward (82% avg)"));
+        let invs = build_investigations(&samples, &spikes, &[], &proc_events, 10);
+        assert_eq!(invs.len(), 1);
+        assert!(invs[0].headline.contains("CPU 92% spike detected"));
+        assert!(invs[0].before.contains("RAM 55% avg"));
+        assert!(invs[0].during.contains("CPU 92% peak"));
+        assert!(invs[0].during.contains("79°C peak"));
+        assert!(invs[0].contributors.contains("Firefox (growth:"));
+        assert!(invs[0].contributors.contains("opencode, Node, Firefox"));
+        assert!(invs[0].after.contains("Memory remained elevated at 82% avg"));
+        assert!(invs[0].confidence.contains("Low"));
     }
 
     #[test]
@@ -1600,6 +1997,8 @@ mod tests {
 
         let (subject, html) = build_week(&conn, &cfg, "2026-W49").unwrap().unwrap();
         assert!(subject.contains("2026-W49 weekly"));
+        assert!(html.contains("this week"));
+        assert!(html.contains("last week"));
         assert!(html.contains("RAM usage increased 20%"));
         assert!(html.contains("Firefox"));
         assert!(html.contains("CPU consumption decreased 22%"));
@@ -1633,5 +2032,32 @@ mod tests {
         assert!(subject.contains("2026-10 monthly"));
         assert!(html.contains("Firefox"));
         assert!(html.contains("18.0% / 75%"));
+    }
+
+    #[test]
+    fn build_month_combines_pruned_summary_and_surviving_raw_samples() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        // Day 1 was pruned into daily_summary (1000 samples @ 10% CPU)
+        conn.execute(
+            "INSERT INTO daily_summary(day,samples,sample_secs,cpu_avg,cpu_peak,mem_avg,mem_peak,swap_peak,load_peak,temp_avg,temp_peak,rx_bytes,tx_bytes,crashes,spikes,anomalies,suspends,updated_ts)
+             VALUES ('2026-10-01', 1000, 10, 10.0, 40.0, 45.0, 60.0, 0.0, 2.0, 50.0, 65.0, 100000000, 20000000, 0, 2, 0, 0, 1000)",
+            [],
+        )
+        .unwrap();
+        // Day 20 still has raw samples (1000 samples would not be needed, just 1000-weight vs 1 sample)
+        let (day20_start, _) = db::local_day_bounds("2026-10-20").unwrap();
+        conn.execute(
+            "INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+             VALUES (?1, 90.0, 80.0, 0.0, 4.0, 75.0, 1000, 500)",
+            params![day20_start + 3600],
+        )
+        .unwrap();
+
+        let cfg = Config::for_test();
+        let (_, html) = build_month(&conn, &cfg, "2026-10").unwrap().unwrap();
+        // Combined total samples = 1001, weighted avg ~ 10.1%, peak = 90%, spikes >= 2
+        assert!(html.contains("1001 samples"), "expected combined sample count: {html}");
+        assert!(html.contains("10.1% / 90%"), "expected combined avg/peak: {html}");
     }
 }

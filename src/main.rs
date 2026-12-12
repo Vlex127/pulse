@@ -37,7 +37,7 @@ fn main() {
                   pulse weekly-report [YYYY-Www]  print a week's intelligence HTML report (default: this week)\n  \
                   pulse monthly-report [YYYY-MM]  print a month's HTML report (default: this month)\n  \
                   pulse dashboard [RANGE]         export self-contained interactive HTML (24h|7d|30d|90d|all|YYYY-MM-DD)\n  \
-                  pulse serve [ADDR]              optional localhost web UI (default: 127.0.0.1:8080)\n  \
+                  pulse serve [ADDR]              optional loopback-only web UI (127.0.0.1:PORT or [::1]:PORT)\n  \
                   pulse test-mail                 send a test email using your SMTP settings\n  \
                  pulse status                    show DB stats and pending emails"
             );
@@ -87,7 +87,7 @@ fn cmd_run(cfg: Config) {
 }
 
 fn cmd_report(cfg: Config, day: Option<String>) {
-    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let conn = db::open_for_read(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
     let day = day.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
     match report::build_day(&conn, &cfg, &day) {
         Ok(Some((subject, html))) => {
@@ -95,12 +95,15 @@ fn cmd_report(cfg: Config, day: Option<String>) {
             println!("{html}");
         }
         Ok(None) => eprintln!("no samples for {day}"),
-        Err(e) => eprintln!("report failed: {e}"),
+        Err(e) => {
+            eprintln!("report failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
 fn cmd_weekly_report(cfg: Config, week: Option<String>) {
-    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let conn = db::open_for_read(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
     let week = week.unwrap_or_else(|| chrono::Local::now().format("%G-W%V").to_string());
     match report::build_week(&conn, &cfg, &week) {
         Ok(Some((subject, html))) => {
@@ -108,12 +111,15 @@ fn cmd_weekly_report(cfg: Config, week: Option<String>) {
             println!("{html}");
         }
         Ok(None) => eprintln!("no samples for {week} (expected YYYY-Www)"),
-        Err(e) => eprintln!("weekly report failed: {e}"),
+        Err(e) => {
+            eprintln!("weekly report failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
 fn cmd_monthly_report(cfg: Config, month: Option<String>) {
-    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let conn = db::open_for_read(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
     let month = month.unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
     match report::build_month(&conn, &cfg, &month) {
         Ok(Some((subject, html))) => {
@@ -121,12 +127,15 @@ fn cmd_monthly_report(cfg: Config, month: Option<String>) {
             println!("{html}");
         }
         Ok(None) => eprintln!("no samples for {month}"),
-        Err(e) => eprintln!("monthly report failed: {e}"),
+        Err(e) => {
+            eprintln!("monthly report failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
 fn cmd_dashboard(cfg: Config, range: Option<String>) {
-    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let conn = db::open_for_read(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
     let range = range.unwrap_or_else(|| "24h".to_string());
     match dashboard::build_dashboard(&conn, &cfg, &range) {
         Ok(Some((title, html))) => {
@@ -156,12 +165,15 @@ fn cmd_serve(cfg: Config, addr: Option<String>) {
 fn cmd_test_mail(cfg: Config) {
     match mailer::send_html(&cfg, "[pulse] test email", "<p>pulse can send mail.</p>") {
         Ok(()) => println!("sent to {}", cfg.mail_to.clone().unwrap_or_default()),
-        Err(e) => eprintln!("failed: {e}"),
+        Err(e) => {
+            eprintln!("failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
 fn cmd_status(cfg: Config) {
-    let conn = db::open(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
+    let conn = db::open_for_read(&cfg.db_path).expect("can't open db (set PULSE_DB?)");
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0))
         .unwrap_or(0);

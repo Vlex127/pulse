@@ -21,6 +21,9 @@ struct TrackedProc {
     logged_start: bool,
     preexisting: bool,
     last_growth_ts: i64,
+    mem_checkpoints: Vec<(i64, u64)>,
+    last_leak_ts: i64,
+    suspend_secs_at_start: i64,
 }
 
 struct AppAccum {
@@ -45,9 +48,12 @@ struct State {
     anomaly_streaks: HashMap<String, u32>,
     last_anomaly_ts: HashMap<String, i64>,
     prev_net: (u64, u64),
+    prev_swap_io: Option<(u64, u64)>,
+    prev_throttle: Option<(u64, u64)>,
     prev_time: Instant,
     prev_ts: i64,
     prev_uptime: Option<u64>,
+    total_suspend_secs: i64,
     last_spike: i64,
     last_boot_touch: i64,
 }
@@ -114,6 +120,9 @@ fn init_state(boot_id: String, now_ts: i64, initial_procs: &[sys::ProcStat]) -> 
                 logged_start: false,
                 preexisting: true,
                 last_growth_ts: now_ts,
+                mem_checkpoints: vec![(now_ts, p.rss_kb)],
+                last_leak_ts: 0,
+                suspend_secs_at_start: 0,
             },
         );
     }
@@ -136,9 +145,12 @@ fn init_state(boot_id: String, now_ts: i64, initial_procs: &[sys::ProcStat]) -> 
         anomaly_streaks: HashMap::new(),
         last_anomaly_ts: HashMap::new(),
         prev_net: sys::read_net(),
+        prev_swap_io: sys::read_vmstat_swap(),
+        prev_throttle: sys::read_thermal_throttle(),
         prev_time: Instant::now(),
         prev_ts: now_ts,
         prev_uptime: sys::read_uptime_secs(),
+        total_suspend_secs: 0,
         last_spike: 0,
         last_boot_touch: now_ts,
     }
@@ -190,6 +202,7 @@ fn tick(cfg: &Config, conn: &mut Connection, st: &mut State) -> rusqlite::Result
         classify_runtime_gap(dt, st.prev_ts, ts, st.prev_uptime, uptime_now, gap_limit)
     {
         if kind == "suspend" {
+            st.total_suspend_secs += extra_secs.max(0);
             let detail = format!("System suspended for ~{}m", (extra_secs / 60).max(1));
             let _ = db::insert_gap(conn, st.prev_ts, ts, &st.boot_id, "suspend", &detail);
             let _ = crash::record_boot_suspend(conn, &st.boot_id, extra_secs);
@@ -245,6 +258,28 @@ fn tick(cfg: &Config, conn: &mut Connection, st: &mut State) -> rusqlite::Result
     }
 
     let mem = sys::read_mem();
+    let cur_swap_io = sys::read_vmstat_swap();
+    let (swap_in_kb, swap_out_kb) = match (st.prev_swap_io, cur_swap_io) {
+        (Some((pin0, pout0)), Some((pin1, pout1))) => (
+            pin1.saturating_sub(pin0) as i64,
+            pout1.saturating_sub(pout0) as i64,
+        ),
+        _ => (0, 0),
+    };
+    st.prev_swap_io = cur_swap_io;
+    let mem_psi = sys::read_mem_psi();
+    let (mem_psi_some, mem_psi_full) = match mem_psi {
+        Some((s, f)) => (Some(s), Some(f)),
+        None => (None, None),
+    };
+    let cur_throttle = sys::read_thermal_throttle();
+    let throttle_events = match (st.prev_throttle, cur_throttle) {
+        (Some((c0, p0)), Some((c1, p1))) => {
+            c1.saturating_sub(c0).max(p1.saturating_sub(p0)) as i64
+        }
+        _ => 0,
+    };
+    st.prev_throttle = cur_throttle;
     let load = sys::read_load1();
     let temp = sys::read_temp();
     let (rx, tx) = sys::read_net();
@@ -265,9 +300,23 @@ fn tick(cfg: &Config, conn: &mut Connection, st: &mut State) -> rusqlite::Result
 
     let txn = conn.transaction()?;
     txn.execute(
-        "INSERT OR REPLACE INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![ts, cpu, mem.mem_pct, mem.swap_pct, load, temp, rx as i64, tx as i64],
+        "INSERT OR REPLACE INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx,swap_in_kb,swap_out_kb,mem_psi_some,mem_psi_full,throttle_events)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![
+            ts,
+            cpu,
+            mem.mem_pct,
+            mem.swap_pct,
+            load,
+            temp,
+            rx as i64,
+            tx as i64,
+            swap_in_kb,
+            swap_out_kb,
+            mem_psi_some,
+            mem_psi_full,
+            throttle_events
+        ],
     )?;
     for (name, c, rss) in &top {
         txn.execute(
@@ -291,19 +340,46 @@ fn tick(cfg: &Config, conn: &mut Connection, st: &mut State) -> rusqlite::Result
             reasons.push(format!("temp {t:.0}°C"));
         }
     }
+    if throttle_events > 0 {
+        reasons.push(format!("thermal throttling ({throttle_events} events)"));
+    }
+    if let (Some(some), Some(full)) = (mem_psi_some, mem_psi_full) {
+        if some >= 25.0 || full >= 10.0 {
+            reasons.push(format!("memory PSI {some:.0}%/{full:.0}%"));
+        }
+    }
+    if swap_in_kb + swap_out_kb >= 16_384 {
+        reasons.push(format!(
+            "active swap {:.0} MB ({:.0} in / {:.0} out)",
+            (swap_in_kb + swap_out_kb) as f64 / 1024.0,
+            swap_in_kb as f64 / 1024.0,
+            swap_out_kb as f64 / 1024.0
+        ));
+    }
     if !reasons.is_empty() && ts - st.last_spike >= 60 {
         db::insert_spike(conn, ts, &reasons.join(", "), &fmt_top(&top))?;
         st.last_spike = ts;
     }
 
-    // --- intelligent anomaly detection against rolling MAD baselines ---
+    // --- intelligent anomaly detection against rolling coverage-filtered MAD baselines ---
     if ts - st.last_baseline_refresh >= 3600 {
-        if let Ok(cache) = baseline::load_baselines(conn, ts, 14, 6, 12) {
+        let min_samples_per_hour = (900 / cfg.sample_secs.max(1)).max(6) as i64;
+        if let Ok(cache) = baseline::load_baselines(conn, ts, 14, 6, 12, min_samples_per_hour) {
             st.baselines = cache;
         }
         st.last_baseline_refresh = ts;
     }
-    detect_anomalies(conn, st, ts, &by_name, &top, &mem, load, temp);
+    detect_anomalies(
+        conn,
+        st,
+        ts,
+        &by_name,
+        &top,
+        &mem,
+        (swap_in_kb, swap_out_kb),
+        load,
+        temp,
+    );
 
     Ok(())
 }
@@ -372,6 +448,7 @@ fn detect_anomalies(
     by_name: &HashMap<String, (f64, u64)>,
     top: &[(String, f64, u64)],
     mem: &sys::Mem,
+    swap_io_kb: (i64, i64),
     load: f64,
     temp: Option<f64>,
 ) {
@@ -394,11 +471,12 @@ fn detect_anomalies(
             if *streak >= 3 && ts - last >= COOLDOWN_SECS {
                 let z = baseline::modified_z_score(obs_mb, &base.rss_mb);
                 let detail = format!(
-                    "{name} RAM reached {:.1} GB ({:.0} MB) vs usual {:.1} GB median (±{:.0} MB MAD); system RAM {:.0}%, swap {:.0}%",
+                    "{name} RAM reached {:.1} GB ({:.0} MB) vs usual {:.1} GB median (±{:.0} MB MAD, {} covered hrs); system RAM {:.0}%, swap {:.0}%",
                     obs_mb / 1024.0,
                     obs_mb,
                     base.rss_mb.median / 1024.0,
                     base.rss_mb.mad,
+                    base.rss_mb.samples,
                     mem.mem_pct,
                     mem.swap_pct
                 );
@@ -439,8 +517,23 @@ fn detect_anomalies(
             let last = st.last_anomaly_ts.get(&key).copied().unwrap_or(0);
             if *streak >= 6 && ts - last >= COOLDOWN_SECS {
                 let z = baseline::modified_z_score(obs, stat);
+                let swap_note = if metric == "swap_pct" {
+                    let (sin, sout) = swap_io_kb;
+                    if sin + sout > 0 {
+                        format!(
+                            " (actively swapping: {:.1} MB in / {:.1} MB out this tick)",
+                            sin as f64 / 1024.0,
+                            sout as f64 / 1024.0
+                        )
+                    } else {
+                        " (swap I/O idle this tick — likely stale pages)".to_string()
+                    }
+                } else {
+                    String::new()
+                };
                 let detail = format!(
-                    "{subject} unusually high at {obs:.1}{unit} vs usual {med:.1}{unit} median (±{mad:.1}{unit} MAD); top: {top_summary}",
+                    "{subject} unusually high at {obs:.1}{unit}{swap_note} vs usual {med:.1}{unit} median (±{mad:.1}{unit} MAD, {} covered hrs); top: {top_summary}",
+                    stat.samples,
                     med = stat.median,
                     mad = stat.mad
                 );
@@ -515,9 +608,95 @@ where
             logged_start: false,
             preexisting: false,
             last_growth_ts: 0,
+            mem_checkpoints: vec![(ts, p.rss_kb)],
+            last_leak_ts: 0,
+            suspend_secs_at_start: st.total_suspend_secs,
         });
         tp.peak_rss_kb = tp.peak_rss_kb.max(p.rss_kb);
         tp.peak_cpu = tp.peak_cpu.max(pct);
+
+        // Monotonic memory leak detector: checkpoint every 5m and detect 3+ consecutive
+        // upward steps (>=15m) without releasing memory back down.
+        let last_cp_ts = tp.mem_checkpoints.last().map(|c| c.0).unwrap_or(0);
+        if ts - last_cp_ts >= 300 {
+            tp.mem_checkpoints.push((ts, p.rss_kb));
+            if tp.mem_checkpoints.len() > 12 {
+                tp.mem_checkpoints.remove(0);
+            }
+            if tp.mem_checkpoints.len() >= 4
+                && (tp.last_leak_ts == 0 || ts - tp.last_leak_ts >= 14_400)
+                && p.rss_kb >= rss_thresh_kb
+                && p.rss_kb >= (tp.peak_rss_kb as f64 * 0.90) as u64
+            {
+                let w = &tp.mem_checkpoints[tp.mem_checkpoints.len() - 4..];
+                let step_min_kb: u64 = 16 * 1024;
+                let monotonic_up = w
+                    .windows(2)
+                    .all(|pair| pair[1].1 >= pair[0].1.saturating_add(step_min_kb));
+                let total_gain = w[3].1.saturating_sub(w[0].1);
+                let pct_gain = if w[0].1 > 0 {
+                    total_gain as f64 / w[0].1 as f64 * 100.0
+                } else {
+                    0.0
+                };
+                if monotonic_up && total_gain >= growth_thresh_kb && pct_gain >= 40.0 {
+                    let id = tp
+                        .identity
+                        .get_or_insert_with(|| {
+                            group::process_identity(&p.name, cmdline_fn(p.pid).as_deref())
+                        })
+                        .clone();
+                    let span_secs = (w[3].0 - w[0].0).max(60);
+                    let tier = if tp.mem_checkpoints.len() >= 6
+                        || (tp.mem_checkpoints.len() >= 5 && total_gain >= 512 * 1024)
+                    {
+                        "Confirmed sustained growth"
+                    } else {
+                        "Suspected leak"
+                    };
+                    let trace = w
+                        .iter()
+                        .map(|(_, kb)| format!("{} MB", kb / 1024))
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    let detail = format!(
+                        "{tier} without release over {}m ({} checkpoints): {trace} (+{} MB)",
+                        span_secs / 60,
+                        tp.mem_checkpoints.len().min(6),
+                        total_gain / 1024
+                    );
+                    let _ = db::insert_proc_event(
+                        conn,
+                        ts,
+                        &st.boot_id,
+                        p.pid,
+                        p.start_ticks,
+                        &tp.canonical,
+                        &tp.raw_name,
+                        &id,
+                        "leak",
+                        pct,
+                        p.rss_kb,
+                        Some(w[0].1),
+                        Some(span_secs),
+                        &detail,
+                    );
+                    let _ = db::insert_anomaly(
+                        conn,
+                        ts,
+                        "process",
+                        &id,
+                        "leak_mb",
+                        p.rss_kb as f64 / 1024.0,
+                        w[0].1 as f64 / 1024.0,
+                        0.0,
+                        pct_gain / 10.0,
+                        &format!("{id} potential memory leak: {detail}"),
+                    );
+                    tp.last_leak_ts = ts;
+                }
+            }
+        }
 
         if !tp.logged_start && !tp.preexisting {
             let rss_heavy = p.rss_kb >= rss_thresh_kb;
@@ -602,11 +781,27 @@ where
     for key in disappeared {
         if let Some(tp) = st.tracked_procs.remove(&key) {
             if tp.logged_start || (tp.preexisting && tp.peak_rss_kb >= rss_thresh_kb) {
-                let dur = (ts - tp.first_seen_ts).max(1);
-                let id = tp.identity.unwrap_or_else(|| tp.raw_name.clone());
+                let wall_dur = (ts - tp.first_seen_ts).max(1);
+                let suspended_during = (st.total_suspend_secs - tp.suspend_secs_at_start)
+                    .clamp(0, wall_dur.saturating_sub(1));
+                let awake_dur = (wall_dur - suspended_during).max(1);
+                let id = tp
+                    .identity
+                    .unwrap_or_else(|| group::process_identity(&tp.raw_name, None));
+                let pre_note = if tp.preexisting { ", preexisting" } else { "" };
+                let dur_note = if suspended_during >= 60 {
+                    format!(
+                        "{}m awake ({}m wall, {:.1}h suspended)",
+                        (awake_dur / 60).max(1),
+                        (wall_dur / 60).max(1),
+                        suspended_during as f64 / 3600.0
+                    )
+                } else {
+                    format!("{}m", (awake_dur / 60).max(1))
+                };
                 let detail = format!(
-                    "Exited after {}m ({id}): peak {} MB RAM, {:.0}% CPU",
-                    (dur / 60).max(1),
+                    "Exited after {dur_note} ({id}, pid {}{pre_note}): peak {} MB RAM, {:.0}% CPU",
+                    key.0,
                     tp.peak_rss_kb / 1024,
                     tp.peak_cpu
                 );
@@ -623,7 +818,7 @@ where
                     tp.peak_cpu,
                     tp.peak_rss_kb,
                     None,
-                    Some(dur),
+                    Some(awake_dur),
                     &detail,
                 );
             }
@@ -808,21 +1003,22 @@ mod tests {
         let mem = sys::Mem {
             mem_pct: 82.0,
             swap_pct: 12.0,
+            ..Default::default()
         };
 
         // Single glitch tick -> reset by normal tick -> no anomaly
-        detect_anomalies(&conn, &mut st, 36_010, &high, &top, &mem, 1.5, Some(60.0));
-        detect_anomalies(&conn, &mut st, 36_020, &normal, &top, &mem, 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_010, &high, &top, &mem, (0, 0), 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_020, &normal, &top, &mem, (0, 0), 1.5, Some(60.0));
         let count0: i64 = conn
             .query_row("SELECT COUNT(*) FROM anomalies", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count0, 0);
 
         // 3 consecutive ticks -> triggers 1 anomaly; 4th tick suppressed by 4h cooldown
-        detect_anomalies(&conn, &mut st, 36_030, &high, &top, &mem, 1.5, Some(60.0));
-        detect_anomalies(&conn, &mut st, 36_040, &high, &top, &mem, 1.5, Some(60.0));
-        detect_anomalies(&conn, &mut st, 36_050, &high, &top, &mem, 1.5, Some(60.0));
-        detect_anomalies(&conn, &mut st, 36_060, &high, &top, &mem, 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_030, &high, &top, &mem, (0, 0), 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_040, &high, &top, &mem, (0, 0), 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_050, &high, &top, &mem, (0, 0), 1.5, Some(60.0));
+        detect_anomalies(&conn, &mut st, 36_060, &high, &top, &mem, (0, 0), 1.5, Some(60.0));
 
         let rows: Vec<(String, String, f64, f64)> = conn
             .prepare("SELECT subject, metric, observed, baseline FROM anomalies")
@@ -860,5 +1056,95 @@ mod tests {
             .unwrap();
         assert_eq!(samples, 2);
         assert_eq!(rss_max, 200 * 1024);
+    }
+
+    #[test]
+    fn leak_detector_flags_sustained_growth_and_ignores_released_bursts() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        let cfg = test_cfg();
+        let mut st = init_state("boot-1".into(), 1000, &[]);
+
+        // Sustained monotonic leak over 15 minutes (rust-analyzer: 500 -> 720 -> 950 -> 1300 MB)
+        let steps_mb = [500u64, 720, 950, 1300];
+        for (i, mb) in steps_mb.iter().enumerate() {
+            let ts = 1000 + (i as i64) * 300;
+            let procs = vec![sys::ProcStat {
+                pid: 9001,
+                start_ticks: 12345,
+                name: "rust-analyzer".into(),
+                ticks: 100 + i as u64 * 10,
+                rss_kb: mb * 1024,
+            }];
+            update_process_lifecycle(&conn, &cfg, &mut st, &procs, ts, 10.0, |_| None);
+        }
+
+        // Compilation burst that grows then releases memory (rustc: 300 -> 800 -> 1200 -> 350 MB)
+        let burst_mb = [300u64, 800, 1200, 350];
+        for (i, mb) in burst_mb.iter().enumerate() {
+            let ts = 3000 + (i as i64) * 300;
+            let procs = vec![sys::ProcStat {
+                pid: 9002,
+                start_ticks: 67890,
+                name: "rustc".into(),
+                ticks: 200 + i as u64 * 100,
+                rss_kb: mb * 1024,
+            }];
+            update_process_lifecycle(&conn, &cfg, &mut st, &procs, ts, 10.0, |_| None);
+        }
+
+        let leaks: Vec<(String, String)> = conn
+            .prepare("SELECT name, detail FROM proc_events WHERE kind='leak'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(leaks.len(), 1);
+        assert_eq!(leaks[0].0, "rust-analyzer");
+        assert!(leaks[0].1.contains("500 MB -> 720 MB -> 950 MB -> 1300 MB"));
+
+        let leak_anom: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM anomalies WHERE metric='leak_mb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leak_anom, 1);
+    }
+
+    #[test]
+    fn process_exit_subtracts_suspend_time_from_awake_duration() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        let cfg = test_cfg();
+        let mut st = init_state("boot-1".into(), 1000, &[]);
+
+        let p1 = vec![sys::ProcStat {
+            pid: 5150,
+            start_ticks: 22_000,
+            name: "Isolated Web Co".into(),
+            ticks: 100,
+            rss_kb: 400 * 1024,
+        }];
+        update_process_lifecycle(&conn, &cfg, &mut st, &p1, 1000, 10.0, |_| None);
+
+        // Simulate 6 hours of suspend while process stays alive, then exits 20m after wake
+        st.total_suspend_secs += 6 * 3600;
+        update_process_lifecycle(&conn, &cfg, &mut st, &[], 1000 + 6 * 3600 + 1200, 10.0, |_| None);
+
+        let (dur, identity, detail): (i64, String, String) = conn
+            .query_row(
+                "SELECT duration_secs, identity, detail FROM proc_events WHERE kind='stop'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(dur, 1200);
+        assert_eq!(identity, "Firefox (renderer)");
+        assert!(detail.contains("20m awake"));
+        assert!(detail.contains("6.0h suspended"));
+        assert!(detail.contains("pid 5150"));
     }
 }

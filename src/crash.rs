@@ -50,7 +50,7 @@ fn reconcile_startup(
         .ok()
         .flatten();
     let kernel_boot_ts = uptime_secs
-        .map(|u| now - u as i64)
+        .map(|u| now.saturating_sub(u as i64).min(now))
         .unwrap_or(now);
 
     match clean_flag.as_deref() {
@@ -168,7 +168,8 @@ fn upsert_active_boot(
         "INSERT INTO boots(boot_id,kernel_boot_ts,first_seen_ts,last_seen_ts,ended_ts,end_reason,daemon_restarts,daemon_failures)
          VALUES (?1,?2,?3,?3,NULL,'running',?4,?5)
          ON CONFLICT(boot_id) DO UPDATE SET
-           last_seen_ts=excluded.last_seen_ts,
+           kernel_boot_ts=MIN(boots.kernel_boot_ts, excluded.kernel_boot_ts, boots.first_seen_ts),
+           last_seen_ts=MAX(boots.last_seen_ts, excluded.last_seen_ts),
            ended_ts=NULL,
            end_reason='running',
            daemon_restarts=boots.daemon_restarts + excluded.daemon_restarts,
@@ -395,5 +396,81 @@ mod tests {
             )
             .unwrap();
         assert_eq!(old_reason, "system_crash");
+    }
+
+    #[test]
+    fn wal_on_disk_recovers_samples_and_records_crash_after_abrupt_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "pulse-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("pulse.db");
+
+        // Simulate boot-1 writing samples in WAL mode and dying without clean_shutdown=1
+        {
+            let conn = db::open(&db_path).unwrap();
+            reconcile_startup(&conn, 10_000, "boot-1", Some(120), 90, false).unwrap();
+            db::meta_set(&conn, "boot_id", "boot-1").unwrap();
+            db::meta_set(&conn, "clean_shutdown", "0").unwrap();
+            for i in 0..5 {
+                conn.execute(
+                    "INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+                     VALUES (?1, 45.0, 82.0, 12.0, 2.5, 76.0, 1000, 500)",
+                    params![10_010 + i * 10],
+                )
+                .unwrap();
+            }
+            // Drop connection abruptly without finish_boot_session or clean_shutdown=1
+        }
+
+        // Reopen on boot-2 after unexpected reboot
+        {
+            let conn = db::open(&db_path).unwrap();
+            reconcile_startup(&conn, 10_400, "boot-2", Some(30), 90, false).unwrap();
+
+            let sample_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sample_cnt, 5, "all committed WAL samples must survive abrupt reboot");
+
+            let crash_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind='system_crash'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(crash_cnt, 1);
+
+            let gap_kind: String = conn
+                .query_row(
+                    "SELECT kind FROM monitoring_gaps WHERE boot_id='boot-2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(gap_kind, "system_crash");
+
+            let (b1_reason, b2_reason): (String, String) = (
+                conn.query_row(
+                    "SELECT end_reason FROM boots WHERE boot_id='boot-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT end_reason FROM boots WHERE boot_id='boot-2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            );
+            assert_eq!(b1_reason, "system_crash");
+            assert_eq!(b2_reason, "running");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

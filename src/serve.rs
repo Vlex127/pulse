@@ -2,11 +2,13 @@
 use crate::{config::Config, dashboard, db};
 use rusqlite::{Connection, OpenFlags};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+const MAX_CONCURRENT_CONNS: usize = 16;
 
 pub struct HttpResponse {
     pub status: u16,
@@ -36,7 +38,7 @@ impl HttpResponse {
 
     fn to_bytes(&self) -> Vec<u8> {
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{}",
             self.status,
             self.reason,
             self.content_type,
@@ -64,20 +66,45 @@ pub fn run(
         eprintln!("[pulse] could not open db read-write for migration: {e}");
     }
     let addr = addr_override.unwrap_or_else(|| cfg.dashboard_addr.clone());
-    let listener = TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+    let socket_addr = parse_loopback_addr(&addr)?;
+    let listener =
+        TcpListener::bind(socket_addr).map_err(|e| format!("failed to bind {socket_addr}: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed to configure listener: {e}"))?;
 
     eprintln!(
-        "[pulse] serving dashboard on http://{addr} (db: {}, Ctrl-C to stop)",
+        "[pulse] serving dashboard on http://{socket_addr} (db: {}, Ctrl-C to stop)",
         cfg.db_path.display()
     );
 
+    let active = Arc::new(AtomicUsize::new(0));
     while running.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _peer)) => {
-                let _ = handle_connection(&mut stream, cfg);
+                if active.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNS {
+                    let resp = HttpResponse::err(
+                        503,
+                        "Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        "too many concurrent connections".into(),
+                    );
+                    let _ = stream.write_all(&resp.to_bytes());
+                    continue;
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let active_c = active.clone();
+                let cfg_c = cfg.clone();
+                thread::spawn(move || {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = Guard(active_c);
+                    let _ = handle_connection(&mut stream, &cfg_c);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -112,15 +139,21 @@ fn handle_connection(stream: &mut TcpStream, cfg: &Config) -> std::io::Result<()
     }
     let req = String::from_utf8_lossy(&buf[..n]);
     let resp = match parse_request_line(&req) {
-        Some((method, target)) => match open_ro(cfg) {
-            Ok(conn) => handle_request(&conn, cfg, method, target),
-            Err(e) => HttpResponse::err(
-                500,
-                "Internal Server Error",
-                "text/plain; charset=utf-8",
-                format!("database error: {e}"),
-            ),
-        },
+        Some((method, target)) => {
+            if let Err(msg) = validate_loopback_headers(&req) {
+                HttpResponse::err(403, "Forbidden", "text/plain; charset=utf-8", msg)
+            } else {
+                match open_ro(cfg) {
+                    Ok(conn) => handle_request(&conn, cfg, method, target),
+                    Err(e) => HttpResponse::err(
+                        500,
+                        "Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        format!("database error: {e}"),
+                    ),
+                }
+            }
+        }
         None => HttpResponse::err(
             400,
             "Bad Request",
@@ -130,6 +163,68 @@ fn handle_connection(stream: &mut TcpStream, cfg: &Config) -> std::io::Result<()
     };
     stream.write_all(&resp.to_bytes())?;
     stream.flush()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !(tail.is_empty() || tail.starts_with(':')) {
+            return false;
+        }
+        return ip.parse::<std::net::IpAddr>().is_ok_and(|addr| addr.is_loopback());
+    }
+    let name = match h.rsplit_once(':') {
+        Some((n, port)) if port.chars().all(|c| c.is_ascii_digit()) => n,
+        _ => h.as_str(),
+    };
+    name == "localhost"
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
+}
+
+fn validate_loopback_headers(req: &str) -> Result<(), String> {
+    for line in req.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("host") && !is_loopback_host(val) {
+            return Err("forbidden host header".into());
+        }
+        if name.eq_ignore_ascii_case("origin") {
+            let trimmed = val.trim();
+            let origin_host = trimmed
+                .strip_prefix("http://")
+                .or_else(|| trimmed.strip_prefix("https://"))
+                .unwrap_or(trimmed);
+            let origin_host = origin_host.split('/').next().unwrap_or(origin_host);
+            if !is_loopback_host(origin_host) {
+                return Err("forbidden cross-origin request".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_loopback_addr(addr: &str) -> Result<SocketAddr, String> {
+    let socket_addr: SocketAddr = addr.parse().map_err(|_| {
+        format!(
+            "invalid bind address {addr:?}; use a loopback IP such as 127.0.0.1:8080 or [::1]:8080"
+        )
+    })?;
+    if !socket_addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing non-loopback bind address {addr:?}; pulse serve exposes private monitoring data and only supports 127.0.0.1 or [::1]"
+        ));
+    }
+    Ok(socket_addr)
 }
 
 pub fn parse_request_line(req: &str) -> Option<(&str, &str)> {
@@ -177,10 +272,15 @@ pub fn handle_request(conn: &Connection, cfg: &Config, method: &str, target: &st
                 Ok(Some((_host, _label, json))) => {
                     HttpResponse::ok("application/json; charset=utf-8", json)
                 }
-                Ok(None) => HttpResponse::ok(
-                    "application/json; charset=utf-8",
-                    "{\"series\":[],\"spikes\":[],\"anomalies\":[],\"events\":[],\"gaps\":[],\"boots\":[],\"proc_events\":[],\"snapshots\":[]}".into(),
-                ),
+                Ok(None) => match dashboard::empty_payload_json(conn, cfg, range) {
+                    Ok(json) => HttpResponse::ok("application/json; charset=utf-8", json),
+                    Err(e) => HttpResponse::err(
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        format!("{{\"error\":{}}}", dashboard::json_escape(&e)),
+                    ),
+                },
                 Err(e) => HttpResponse::err(
                     400,
                     "Bad Request",
@@ -203,6 +303,28 @@ pub fn handle_request(conn: &Connection, cfg: &Config, method: &str, target: &st
                 dashboard::build_inspect_json(conn, ts),
             )
         }
+        "/api/proc" => {
+            let Some(raw_name) = query_param(query, "name") else {
+                return HttpResponse::err(
+                    400,
+                    "Bad Request",
+                    "application/json; charset=utf-8",
+                    "{\"error\":\"missing name\"}".into(),
+                );
+            };
+            let name = percent_decode(raw_name);
+            let range = query_param(query, "range").unwrap_or("24h");
+            match dashboard::build_proc_history_json(conn, cfg, &name, range) {
+                Ok(json) => HttpResponse::ok("application/json; charset=utf-8", json),
+                Err(e) => HttpResponse::err(
+                    400,
+                    "Bad Request",
+                    "application/json; charset=utf-8",
+                    format!("{{\"error\":{}}}", dashboard::json_escape(&e)),
+                ),
+            }
+        }
+        "/favicon.ico" => HttpResponse::err(204, "No Content", "image/x-icon", String::new()),
         "/health" => HttpResponse::ok("application/json; charset=utf-8", "{\"ok\":true}".into()),
         _ => HttpResponse::err(
             404,
@@ -213,11 +335,66 @@ pub fn handle_request(conn: &Connection, cfg: &Config, method: &str, target: &st
     }
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db;
     use rusqlite::params;
+
+    #[test]
+    fn serve_only_accepts_loopback_socket_addresses() {
+        assert_eq!(
+            parse_loopback_addr("127.0.0.1:8080").unwrap(),
+            "127.0.0.1:8080".parse().unwrap()
+        );
+        assert_eq!(
+            parse_loopback_addr("[::1]:8080").unwrap(),
+            "[::1]:8080".parse().unwrap()
+        );
+        assert!(parse_loopback_addr("0.0.0.0:8080").is_err());
+        assert!(parse_loopback_addr("192.168.1.2:8080").is_err());
+        assert!(parse_loopback_addr("localhost:8080").is_err());
+    }
+
+    #[test]
+    fn rejects_non_loopback_host_and_origin_headers() {
+        assert!(validate_loopback_headers("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n").is_ok());
+        assert!(validate_loopback_headers("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n").is_ok());
+        assert!(validate_loopback_headers("GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n").is_ok());
+        assert!(validate_loopback_headers("GET / HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n").is_err());
+        assert!(validate_loopback_headers(
+            "GET /api/data HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\n\r\n"
+        )
+        .is_err());
+        assert!(validate_loopback_headers(
+            "GET /api/data HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\n\r\n"
+        )
+        .is_ok());
+    }
 
     #[test]
     fn parses_http_request_and_query_params() {
@@ -260,11 +437,24 @@ mod tests {
         assert_eq!(inspect.status, 200);
         assert!(inspect.body.contains("Firefox"));
 
+        let proc_hist = handle_request(&conn, &cfg, "GET", "/api/proc?name=Firefox&range=24h");
+        assert_eq!(proc_hist.status, 200);
+        assert!(proc_hist.body.contains("\"name\":\"Firefox\""));
+        assert!(proc_hist.body.contains("2929"));
+
         let bad_inspect = handle_request(&conn, &cfg, "GET", "/api/inspect");
         assert_eq!(bad_inspect.status, 400);
 
         let missing = handle_request(&conn, &cfg, "GET", "/nope");
         assert_eq!(missing.status, 404);
+
+        let fav = handle_request(&conn, &cfg, "GET", "/favicon.ico");
+        assert_eq!(fav.status, 204);
+
+        let empty_day = handle_request(&conn, &cfg, "GET", "/api/data?range=2020-01-01");
+        assert_eq!(empty_day.status, 200);
+        assert!(empty_day.body.contains("\"start_ts\":"));
+        assert!(empty_day.body.contains("\"bucket_secs\":"));
 
         let post = handle_request(&conn, &cfg, "POST", "/");
         assert_eq!(post.status, 405);

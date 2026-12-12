@@ -5,6 +5,10 @@ use std::collections::HashMap;
 /// so these are prefixes. Add your own rows here.
 const RULES: &[(&str, &str)] = &[
     ("firefox", "Firefox"),
+    ("geckomain", "Firefox"),
+    ("forkserver", "Firefox"),
+    ("glxtest", "Firefox"),
+    ("vaapitest", "Firefox"),
     ("isolated web co", "Firefox"),
     ("isolated servic", "Firefox"),
     ("web content", "Firefox"),
@@ -14,10 +18,21 @@ const RULES: &[(&str, &str)] = &[
     ("socket process", "Firefox"),
     ("utility process", "Firefox"),
     ("exif extract", "Firefox"),
+    ("librewolf", "LibreWolf"),
+    ("zen-bin", "Zen Browser"),
+    ("webkitwebproces", "WebKit"),
+    ("webkitnetworkpr", "WebKit"),
+    ("webkitgpup", "WebKit"),
+    ("webkitstoragepr", "WebKit"),
+    ("epiphany", "WebKit"),
     ("chromium", "Chromium"),
     ("chrome", "Chrome"),
     ("brave", "Brave"),
+    ("vivaldi", "Vivaldi"),
+    ("msedge", "Edge"),
+    ("opera", "Opera"),
     ("xfce4-", "XFCE desktop"),
+    ("rust-analyzer", "rust-analyzer"),
     ("rustc", "Rust toolchain"),
     ("cargo", "Rust toolchain"),
     ("rust-lld", "Rust toolchain"),
@@ -38,9 +53,15 @@ pub fn canonical(comm: &str) -> String {
 }
 
 /// Extract a compact, safe individual process identity from `comm` and optional `/proc/<pid>/cmdline`.
-/// Preserves script/project context for Node, Python, and Cargo without leaking CLI flag values or inline code.
+/// Separates browser subprocess roles (parent, renderer, extensions, gpu, utility) and preserves
+/// script/project context for Node, Python, and Cargo without leaking CLI flag values or inline code.
 pub fn process_identity(comm: &str, cmdline: Option<&[String]>) -> String {
     let lower = comm.to_lowercase();
+
+    if let Some(browser_role) = classify_browser_role(&lower, cmdline) {
+        return browser_role;
+    }
+
     let Some(args) = cmdline.filter(|a| !a.is_empty()) else {
         return comm.to_string();
     };
@@ -59,6 +80,95 @@ pub fn process_identity(comm: &str, cmdline: Option<&[String]>) -> String {
         }
     }
     comm.to_string()
+}
+
+fn classify_browser_role(lower: &str, cmdline: Option<&[String]>) -> Option<String> {
+    // Firefox subprocess roles from kernel comm
+    if lower.starts_with("firefox") || lower.starts_with("geckomain") {
+        return Some("Firefox (parent)".into());
+    }
+    if lower.starts_with("isolated web co")
+        || lower.starts_with("isolated servic")
+        || lower.starts_with("web content")
+    {
+        return Some("Firefox (renderer)".into());
+    }
+    if lower.starts_with("webextensions") {
+        return Some("Firefox (extensions)".into());
+    }
+    if lower.starts_with("privileged cont") {
+        return Some("Firefox (privileged)".into());
+    }
+    if lower.starts_with("rdd process")
+        || lower.starts_with("utility process")
+        || lower.starts_with("socket process")
+        || lower.starts_with("exif extract")
+        || lower.starts_with("forkserver")
+        || lower.starts_with("glxtest")
+        || lower.starts_with("vaapitest")
+    {
+        return Some("Firefox (utility)".into());
+    }
+
+    // WebKit / Epiphany subprocess roles
+    if lower.starts_with("epiphany") {
+        return Some("WebKit (parent)".into());
+    }
+    if lower.starts_with("webkitwebproces") {
+        return Some("WebKit (renderer)".into());
+    }
+    if lower.starts_with("webkitgpup") {
+        return Some("WebKit (gpu)".into());
+    }
+    if lower.starts_with("webkitnetworkpr") || lower.starts_with("webkitstoragepr") {
+        return Some("WebKit (utility)".into());
+    }
+
+    // Chromium-family subprocess roles from --type= flag
+    let chromium_family = if lower.starts_with("chromium") {
+        Some("Chromium")
+    } else if lower.starts_with("chrome") {
+        Some("Chrome")
+    } else if lower.starts_with("brave") {
+        Some("Brave")
+    } else if lower.starts_with("vivaldi") {
+        Some("Vivaldi")
+    } else if lower.starts_with("msedge") {
+        Some("Edge")
+    } else if lower.starts_with("opera") {
+        Some("Opera")
+    } else {
+        None
+    };
+    if let Some(brand) = chromium_family {
+        if let Some(args) = cmdline {
+            let mut is_ext = false;
+            let mut proc_type: Option<&str> = None;
+            for a in args {
+                if a == "--extension-process" {
+                    is_ext = true;
+                } else if let Some(t) = a.strip_prefix("--type=") {
+                    proc_type = Some(t);
+                }
+            }
+            if is_ext {
+                return Some(format!("{brand} (extensions)"));
+            }
+            let role = match proc_type {
+                Some("renderer") => "renderer",
+                Some("gpu-process") => "gpu",
+                Some("utility") | Some("zygote") | Some("broker") | Some("crashpad-handler") => {
+                    "utility"
+                }
+                Some(other) => return Some(format!("{brand} ({})", sanitize_label(other, 20))),
+                None => "parent",
+            };
+            return Some(format!("{brand} ({role})"));
+        }
+        return Some(format!("{brand} (parent)"));
+    }
+
+    None
 }
 
 fn extract_node_target(args: &[String]) -> Option<String> {
@@ -161,6 +271,10 @@ mod tests {
         assert_eq!(canonical("Isolated Web Co"), "Firefox");
         assert_eq!(canonical("firefox-esr"), "Firefox");
         assert_eq!(canonical("Web Content"), "Firefox");
+        assert_eq!(canonical("GeckoMain"), "Firefox");
+        assert_eq!(canonical("WebKitWebProces"), "WebKit");
+        assert_eq!(canonical("WebKitNetworkPr"), "WebKit");
+        assert_eq!(canonical("rust-analyzer-p"), "rust-analyzer");
     }
 
     #[test]
@@ -214,5 +328,22 @@ mod tests {
         assert_eq!(process_identity("python3", Some(&py_inline)), "python3");
         assert_eq!(canonical("node"), "Node");
         assert_eq!(canonical("python3.12"), "Python");
+    }
+
+    #[test]
+    fn browser_subprocess_roles() {
+        assert_eq!(process_identity("firefox-esr", None), "Firefox (parent)");
+        assert_eq!(process_identity("Isolated Web Co", None), "Firefox (renderer)");
+        assert_eq!(process_identity("WebExtensions", None), "Firefox (extensions)");
+        assert_eq!(process_identity("Utility Process", None), "Firefox (utility)");
+        assert_eq!(process_identity("WebKitWebProces", None), "WebKit (renderer)");
+        assert_eq!(process_identity("WebKitNetworkPr", None), "WebKit (utility)");
+
+        let cr_rend = vec!["chromium".into(), "--type=renderer".into()];
+        assert_eq!(process_identity("chromium", Some(&cr_rend)), "Chromium (renderer)");
+        let cr_ext = vec!["chrome".into(), "--type=renderer".into(), "--extension-process".into()];
+        assert_eq!(process_identity("chrome", Some(&cr_ext)), "Chrome (extensions)");
+        let cr_parent = vec!["brave".into(), "https://example.com".into()];
+        assert_eq!(process_identity("brave", Some(&cr_parent)), "Brave (parent)");
     }
 }

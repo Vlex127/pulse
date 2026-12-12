@@ -1,8 +1,19 @@
 //! "Today vs your usual": compares a day against the average of the previous 7 days.
-use crate::{group, style};
+use crate::{db, group, style};
+use chrono::{Duration, NaiveDate};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+
+type DayStatsRow = (f64, f64, f64, Option<f64>, Option<f64>, f64);
+
+fn prev_7_day_window(day: &str) -> Option<(String, i64, i64)> {
+    let target = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    let start_day = (target - Duration::days(7)).format("%Y-%m-%d").to_string();
+    let (start_ts, _) = db::local_day_bounds(&start_day)?;
+    let (end_ts, _) = db::local_day_bounds(day)?;
+    Some((start_day, start_ts, end_ts))
+}
 
 pub struct Baseline {
     pub days: usize,
@@ -46,14 +57,19 @@ fn mean_opt(v: &[Option<f64>]) -> Option<f64> {
 /// Averages of the daily stats of the previous 7 days. Only days with at least
 /// `min_samples` samples count, so a 10-minute test run doesn't skew the baseline.
 pub fn load(conn: &Connection, day: &str, min_samples: i64) -> rusqlite::Result<Option<Baseline>> {
+    let Some((_, start_ts, end_ts)) = prev_7_day_window(day) else {
+        return Ok(None);
+    };
     let mut st = conn.prepare(
         "SELECT AVG(cpu),AVG(mem_pct),MAX(mem_pct),AVG(temp),MAX(temp),MAX(load1) FROM (
-           SELECT date(ts,'unixepoch','localtime') AS d, cpu, mem_pct, temp, load1 FROM samples
-         ) WHERE d < ?1 AND d >= date(?1,'-7 days')
-         GROUP BY d HAVING COUNT(*) >= ?2",
+           SELECT date(ts,'unixepoch','localtime') AS d, cpu, mem_pct, temp, load1
+           FROM samples
+           WHERE ts >= ?1 AND ts < ?2
+         )
+         GROUP BY d HAVING COUNT(*) >= ?3",
     )?;
-    let rows = st
-        .query_map(params![day, min_samples], |r| {
+    let rows: Vec<DayStatsRow> = st
+        .query_map(params![start_ts, end_ts, min_samples], |r| {
             Ok((
                 r.get::<_, f64>(0)?,
                 r.get::<_, f64>(1)?,
@@ -67,7 +83,7 @@ pub fn load(conn: &Connection, day: &str, min_samples: i64) -> rusqlite::Result<
     if rows.is_empty() {
         return Ok(None);
     }
-    let col = |f: fn(&(f64, f64, f64, Option<f64>, Option<f64>, f64)) -> f64| -> f64 {
+    let col = |f: fn(&DayStatsRow) -> f64| -> f64 {
         mean(&rows.iter().map(f).collect::<Vec<_>>())
     };
     Ok(Some(Baseline {
@@ -82,17 +98,34 @@ pub fn load(conn: &Connection, day: &str, min_samples: i64) -> rusqlite::Result<
 }
 
 /// Average daily network usage (MB, down+up, all non-loopback interfaces) over the previous 7 days.
-/// If you already keep a per-day data table, swap this query for yours.
+/// Prefers indexed `net_daily` rows and falls back to `samples` deltas for legacy data.
 pub fn data_mb(conn: &Connection, day: &str) -> rusqlite::Result<Option<f64>> {
+    let Some((start_day, start_ts, end_ts)) = prev_7_day_window(day) else {
+        return Ok(None);
+    };
+    let mut daily_st = conn.prepare(
+        "SELECT rx + tx FROM net_daily WHERE day >= ?1 AND day < ?2 AND (rx + tx) > 0",
+    )?;
+    let daily_mb: Vec<f64> = daily_st
+        .query_map(params![start_day, day], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|b| b as f64 / 1_048_576.0)
+        .collect();
+    if !daily_mb.is_empty() {
+        return Ok(Some(mean(&daily_mb)));
+    }
+
     let mut st = conn.prepare(
         "SELECT SUM(MAX(0, rx - prx) + MAX(0, tx - ptx)) FROM (
            SELECT date(ts,'unixepoch','localtime') AS d, net_rx AS rx, net_tx AS tx,
                   LAG(net_rx) OVER (ORDER BY ts) AS prx, LAG(net_tx) OVER (ORDER BY ts) AS ptx
            FROM samples
-         ) WHERE prx IS NOT NULL AND d < ?1 AND d >= date(?1,'-7 days') GROUP BY d",
+           WHERE ts >= ?1 AND ts < ?2
+         ) WHERE prx IS NOT NULL GROUP BY d",
     )?;
     let totals = st
-        .query_map(params![day], |r| r.get::<_, Option<i64>>(0))?
+        .query_map(params![start_ts, end_ts], |r| r.get::<_, Option<i64>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mb: Vec<f64> = totals
         .into_iter()
@@ -106,10 +139,12 @@ pub fn data_mb(conn: &Connection, day: &str) -> rusqlite::Result<Option<f64>> {
 /// Average CPU% per grouped process name over the previous 7 days (absent = 0 for that sample).
 pub fn proc_avg(conn: &Connection, day: &str) -> rusqlite::Result<HashMap<String, f64>> {
     let mut out: HashMap<String, f64> = HashMap::new();
+    let Some((_, start_ts, end_ts)) = prev_7_day_window(day) else {
+        return Ok(out);
+    };
     let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM samples
-         WHERE date(ts,'unixepoch','localtime') < ?1 AND date(ts,'unixepoch','localtime') >= date(?1,'-7 days')",
-        params![day],
+        "SELECT COUNT(*) FROM samples WHERE ts >= ?1 AND ts < ?2",
+        params![start_ts, end_ts],
         |r| r.get(0),
     )?;
     if n == 0 {
@@ -117,10 +152,10 @@ pub fn proc_avg(conn: &Connection, day: &str) -> rusqlite::Result<HashMap<String
     }
     let mut st = conn.prepare(
         "SELECT name, SUM(cpu) FROM top_procs
-         WHERE date(ts,'unixepoch','localtime') < ?1 AND date(ts,'unixepoch','localtime') >= date(?1,'-7 days')
+         WHERE ts >= ?1 AND ts < ?2
          GROUP BY name",
     )?;
-    let rows = st.query_map(params![day], |r| {
+    let rows = st.query_map(params![start_ts, end_ts], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
     })?;
     for row in rows {
@@ -207,7 +242,6 @@ pub fn render(
 pub struct RobustStat {
     pub median: f64,
     pub mad: f64,
-    #[allow(dead_code)]
     pub samples: usize,
 }
 
@@ -296,17 +330,20 @@ pub fn robust_threshold(
 }
 
 /// Load rolling per-app and system baselines strictly prior to the current hour.
-/// Uses `app_hourly` (all tracked apps, not just top_procs) and supplements from `top_procs`
-/// only when an app lacks sufficient `app_hourly` history.
+/// Filters out sparse hours (`samples < min_samples_per_hour`) so brief wake/boot fragments
+/// do not distort baselines during low-coverage periods.
 pub fn load_baselines(
     conn: &Connection,
     now_ts: i64,
     lookback_days: i64,
     min_app_hours: usize,
     min_sys_hours: usize,
+    min_samples_per_hour: i64,
 ) -> rusqlite::Result<BaselineCache> {
     let cur_hour = now_ts - now_ts.rem_euclid(3600);
     let since_ts = cur_hour - lookback_days * 86_400;
+    let min_app_samp = min_samples_per_hour.clamp(1, 30);
+    let min_sys_samp = min_samples_per_hour.max(1);
 
     // 1) App baselines from app_hourly: (name -> map<hour_ts, (rss_mb, cpu_pct)>)
     let mut app_hours: HashMap<String, HashMap<i64, (f64, f64)>> = HashMap::new();
@@ -314,9 +351,9 @@ pub fn load_baselines(
         let mut st = conn.prepare(
             "SELECT name, hour_ts, rss_sum_kb * 1.0 / MAX(samples, 1), cpu_sum * 1.0 / MAX(samples, 1)
              FROM app_hourly
-             WHERE hour_ts >= ?1 AND hour_ts < ?2",
+             WHERE hour_ts >= ?1 AND hour_ts < ?2 AND samples >= ?3",
         )?;
-        let rows = st.query_map(params![since_ts, cur_hour], |r| {
+        let rows = st.query_map(params![since_ts, cur_hour, min_app_samp], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -336,9 +373,10 @@ pub fn load_baselines(
             "SELECT name, (ts / 3600) * 3600 AS hr, AVG(rss_kb) / 1024.0, AVG(cpu)
              FROM top_procs
              WHERE ts >= ?1 AND ts < ?2
-             GROUP BY name, hr",
+             GROUP BY name, hr
+             HAVING COUNT(*) >= ?3",
         )?;
-        let rows = st.query_map(params![since_ts, cur_hour], |r| {
+        let rows = st.query_map(params![since_ts, cur_hour, min_app_samp], |r| {
             Ok((
                 group::canonical(&r.get::<_, String>(0)?),
                 r.get::<_, i64>(1)?,
@@ -365,7 +403,7 @@ pub fn load_baselines(
         }
     }
 
-    // 3) System hourly baselines from samples
+    // 3) System hourly baselines from well-covered sample hours only
     let mut mem_vals = Vec::new();
     let mut swap_vals = Vec::new();
     let mut load_vals = Vec::new();
@@ -375,9 +413,10 @@ pub fn load_baselines(
             "SELECT AVG(mem_pct), AVG(swap_pct), AVG(load1), AVG(temp)
              FROM samples
              WHERE ts >= ?1 AND ts < ?2
-             GROUP BY (ts / 3600)",
+             GROUP BY (ts / 3600)
+             HAVING COUNT(*) >= ?3",
         )?;
-        let rows = st.query_map(params![since_ts, cur_hour], |r| {
+        let rows = st.query_map(params![since_ts, cur_hour, min_sys_samp], |r| {
             Ok((
                 r.get::<_, f64>(0)?,
                 r.get::<_, f64>(1)?,
@@ -446,9 +485,34 @@ mod tests {
             )
             .unwrap();
         }
-        let cache = load_baselines(&conn, now, 14, 6, 6).unwrap();
+        let cache = load_baselines(&conn, now, 14, 6, 6, 6).unwrap();
         let ff = cache.apps.get("Firefox").expect("Firefox baseline present");
         assert!((ff.rss_mb.median - 2048.0).abs() < 0.01);
         assert_eq!(ff.rss_mb.samples, 8);
+    }
+
+    #[test]
+    fn load_baselines_ignores_sparse_hours() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_for_test(&conn).unwrap();
+        let now = 1_700_000_000i64;
+        let cur_hr = now - now.rem_euclid(3600);
+        // 8 sparse hours with only 2 samples each -> should be excluded when min_samples_per_hour = 30
+        for i in 1..=8 {
+            let hr = cur_hr - i * 3600;
+            db::upsert_app_hourly(&conn, hr, "Firefox", 2, 2 * 9000 * 1024, 9000 * 1024, 2.0, 1.0)
+                .unwrap();
+            for s in 0..2 {
+                conn.execute(
+                    "INSERT INTO samples(ts,cpu,mem_pct,swap_pct,load1,temp,net_rx,net_tx)
+                     VALUES (?1, 5.0, 95.0, 0.0, 0.5, 45.0, 0, 0)",
+                    params![hr + s * 10],
+                )
+                .unwrap();
+            }
+        }
+        let cache = load_baselines(&conn, now, 14, 6, 6, 30).unwrap();
+        assert!(!cache.apps.contains_key("Firefox"));
+        assert!(cache.system.mem_pct.is_none());
     }
 }

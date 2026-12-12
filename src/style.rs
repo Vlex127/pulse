@@ -173,14 +173,20 @@ pub fn bar(pct: f64, color: &str) -> String {
 }
 
 pub fn delta_head(h: &mut String) {
+    delta_head_labels(h, "today", "usual");
+}
+
+pub fn delta_head_labels(h: &mut String, current: &str, baseline: &str) {
     let _ = write!(
         h,
         "<tr style=\"font-size:11px;color:{}\">\
          <td style=\"padding:0 12px 6px 0\"></td>\
-         <td align=\"right\" style=\"padding:0 12px 6px 0\">today</td>\
-         <td align=\"right\" style=\"padding:0 12px 6px 0\">usual</td>\
+         <td align=\"right\" style=\"padding:0 12px 6px 0\">{}</td>\
+         <td align=\"right\" style=\"padding:0 12px 6px 0\">{}</td>\
          <td style=\"padding:0 0 6px 12px\"></td></tr>",
-        FAINT
+        FAINT,
+        esc(current),
+        esc(baseline)
     );
 }
 
