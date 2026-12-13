@@ -2,7 +2,12 @@
 name = "pulse"
 version = "0.1.0"
 edition = "2021"
-description = "Tiny Linux system monitor: samples to SQLite, catches crashes, emails a daily report"
+description = "Single-binary Linux system monitor: SQLite telemetry, PSS memory attribution, PSI/swap tracking, leak & crash detection, and offline HTML dashboards"
+license = "MIT"
+repository = "https://github.com/Vlex127/pulse"
+readme = "README.md"
+keywords = ["linux", "monitoring", "sqlite", "observability", "systemd"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

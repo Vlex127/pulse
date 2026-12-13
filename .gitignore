@@ -1,5 +1,7 @@
 /target
+/screenshots
 *.db
 *.db-wal
 *.db-shm
 today.html
+dash.html
